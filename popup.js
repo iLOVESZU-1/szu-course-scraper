@@ -3,6 +3,22 @@ const AUTO_HOSTS_KEY = "courseScraper:autoHosts:v2";
 const FILTER_PREFS_KEY = "courseScraper:categoryFilters";
 const POPUP_SOURCE = "course-scraper-popup:0.7.5";
 
+// Keep in sync with manifest.json and content-script.js.
+const COURSE_ORIGINS = new Set([
+  "http://bkxk.szu.edu.cn",
+  "https://bkxk.szu.edu.cn",
+  "https://bkxk.webvpn.szu.edu.cn"
+]);
+
+function isSupportedCourseUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return ["http:", "https:"].includes(parsed.protocol) && COURSE_ORIGINS.has(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
 const state = {
   activeTabId: null,
   currentUrl: "",
@@ -175,6 +191,11 @@ els.showCalendar.addEventListener("click", async () => {
 els.clearAllCache.addEventListener("click", clearAllCourseCache);
 
 els.autoToggle.addEventListener("change", async () => {
+  if (!isSupportedCourseUrl(state.currentUrl)) {
+    els.autoToggle.checked = false;
+    setStatus("请在深圳大学本科选课页面开启自动爬取。", "warn");
+    return;
+  }
   const enabled = els.autoToggle.checked;
   const data = await storageGet([AUTO_HOSTS_KEY]);
   const autoHosts = data[AUTO_HOSTS_KEY] || {};
@@ -339,7 +360,8 @@ async function init() {
   const groupKey = groupCacheKeyForHost(state.currentHost);
   const planKey = planCacheKeyForHost(state.currentHost);
   const data = await storageGet([AUTO_HOSTS_KEY, FILTER_PREFS_KEY, LAST_RESULT_KEY, hostKey, deletedKey, groupKey, planKey]);
-  els.autoToggle.checked = data[AUTO_HOSTS_KEY]?.[state.currentHost] === true;
+  els.autoToggle.disabled = !isSupportedCourseUrl(state.currentUrl);
+  els.autoToggle.checked = !els.autoToggle.disabled && data[AUTO_HOSTS_KEY]?.[state.currentHost] === true;
   state.excludedCategories = new Set(data[FILTER_PREFS_KEY] || []);
   state.deletedCourseKeys = new Set(data[deletedKey] || []);
   state.courseGroups = Array.isArray(data[groupKey]?.groups) ? data[groupKey].groups : [];
@@ -1195,6 +1217,9 @@ function sendToActiveTab(type, payload = {}) {
   if (!state.activeTabId) {
     return Promise.reject(new Error("没有找到当前标签页"));
   }
+  if (!isSupportedCourseUrl(state.currentUrl)) {
+    return Promise.reject(new Error("请在深圳大学本科选课页面使用抓取或课表预览。"));
+  }
 
   const message = {
     source: POPUP_SOURCE,
@@ -1224,7 +1249,7 @@ function postMessageToActiveTab(message) {
     chrome.tabs.sendMessage(state.activeTabId, message, (response) => {
       const error = chrome.runtime.lastError;
       if (error) {
-        reject(new Error(error.message || "无法访问此页面，请在普通网页或教务系统页面中使用。"));
+        reject(new Error(error.message || "无法访问此页面，请在深圳大学本科选课页面中使用。"));
         return;
       }
       resolve(response);
@@ -1257,7 +1282,7 @@ function injectContentScript() {
 }
 
 function canInjectContentScript() {
-  return Boolean(state.activeTabId && chrome.scripting?.executeScript);
+  return Boolean(state.activeTabId && isSupportedCourseUrl(state.currentUrl) && chrome.scripting?.executeScript);
 }
 
 function isStaleContentScriptError(error) {
