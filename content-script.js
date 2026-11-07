@@ -1,4 +1,14 @@
 (() => {
+  // Keep in sync with manifest.json and popup.js.
+  const courseOrigins = new Set([
+    "http://bkxk.szu.edu.cn",
+    "https://bkxk.szu.edu.cn",
+    "https://bkxk.webvpn.szu.edu.cn"
+  ]);
+  if (!["http:", "https:"].includes(location.protocol) || !courseOrigins.has(location.origin)) {
+    return;
+  }
+
   const VERSION = "0.7.5";
   if (window.__courseScraperLoadedVersion === VERSION) {
     return;
