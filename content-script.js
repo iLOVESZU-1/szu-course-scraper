@@ -9,7 +9,7 @@
     return;
   }
 
-  const VERSION = "0.7.5";
+  const VERSION = chrome.runtime.getManifest().version;
   if (window.__courseScraperLoadedVersion === VERSION) {
     return;
   }
@@ -19,7 +19,7 @@
   const LAST_RESULT_KEY = "courseScraper:lastResult";
   const AUTO_HOSTS_KEY = "courseScraper:autoHosts:v2";
   const CONTENT_SOURCE = "course-scraper-content";
-  const POPUP_SOURCE = "course-scraper-popup:0.7.5";
+  const POPUP_SOURCE = `course-scraper-popup:${VERSION}`;
   const POPUP_SOURCES = new Set([POPUP_SOURCE, "course-scraper-popup:0.4.9", "course-scraper-popup:0.4.8", "course-scraper-popup:0.4.7", "course-scraper-popup:0.4.6", "course-scraper-popup:0.4.5", "course-scraper-popup:0.4.4", "course-scraper-popup:0.4.3", "course-scraper-popup:0.4.2", "course-scraper-popup:0.4.1", "course-scraper-popup:0.4.0", "course-scraper-popup:0.3.1", "course-scraper-popup:0.3.0", "course-scraper-popup:0.2.4", "course-scraper-popup:0.2.3", "course-scraper-popup:0.2.2", "course-scraper-popup-v2", "course-scraper-popup"]);
 
   const FIELD_ALIASES = {
@@ -34,13 +34,14 @@
   };
 
   const ALL_LABELS = Object.values(FIELD_ALIASES).flat().sort((a, b) => b.length - a.length);
-  const WEEKDAY_RE = /(星期[一二三四五六日天]|周[一二三四五六日天]|礼拜[一二三四五六日天]|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)/i;
+  const LABEL_PREFIX = new RegExp("^(?:" + ALL_LABELS.map(escapeRegExp).join("|") + ")\\s*[:：]\\s*", "i");
+  const WEEKDAY_RE = /((?:星期|周|礼拜)[一二三四五六日天七]|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)/i;
   const SECTION_RE = /(?:第\s*)?\d{1,2}\s*(?:[-~至到\u2013\u2014]\s*\d{1,2})?\s*节/;
   const SECTION_GLOBAL_RE = /(?:第\s*)?\d{1,2}\s*(?:[-~至到\u2013\u2014]\s*\d{1,2})?\s*节/g;
   const TIME_RANGE_RE = /\d{1,2}:\d{2}\s*(?:[-~至到\u2013\u2014]\s*)\d{1,2}:\d{2}/;
-  const WEEK_RANGE_RE = /(?:第\s*)?\d{1,2}\s*(?:[-~至到\u2013\u2014]\s*\d{1,2})?\s*(?:周|周次)/;
+  const WEEK_RANGE_RE = /(?:第\s*)?\d{1,2}\s*(?:[-~至到\u2013\u2014]\s*\d{1,2})?\s*(?:周次?|[单双]周)(?:\s*[（(][单双]周?[)）])?/;
   const DETAIL_CONTROL_RE = /(课程详情|教学班详情|查看详情|详情|明细|上课安排|授课安排|展开|查看)/;
-  const DETAIL_CONTROL_NEGATIVE_RE = /(复制|下载|导出|删除|保存|提交|选课|退选|收藏|帮助|刷新|搜索|查询)/;
+  const DETAIL_CONTROL_NEGATIVE_RE = /(复制|下载|导出|删除|保存|提交|确认|确定|选课|退课|退选|选中|加入|志愿|收藏|帮助|刷新|搜索|查询)/;
   const MAX_DETAIL_CLICKS = 200;
 
   let picker = null;
@@ -72,17 +73,34 @@
         });
       }
       case "SCAN_COURSE_GROUPS": {
+        ensureSessionActive();
+        if (activeExpandJob) {
+          throw new Error("正在读取课程，请等待当前任务结束");
+        }
         const groups = scanCourseGroups(document.body);
         const directCourses = extractPublicElectiveTableCourses(document.body);
-        return {
-          ok: true,
-          groups,
-          count: groups.length,
-          result: directCourses.length ? buildDirectPublicResult(directCourses, "校公选课当前页") : null
-        };
+        const result = directCourses.length ? buildDirectPublicResult(directCourses, "校公选课当前页") : null;
+        if (result) await saveResult(result);
+        return { ok: true, groups, count: groups.length, result };
       }
       case "SCAN_COURSE_GROUPS_ALL_PAGES": {
-        return scanCourseGroupsAcrossPages(message.payload || {});
+        ensureSessionActive();
+        if (activeExpandJob) {
+          throw new Error("正在读取课程，请等待当前任务结束");
+        }
+        activeExpandJob = scanCourseGroupsAcrossPages(message.payload || {});
+        try {
+          const response = await activeExpandJob;
+          if (response.result) {
+            await saveResult(response.result);
+          } else if (response.groups.length) {
+            // The popup can close while the page is still scanning.
+            await storageSet({ [`courseScraper:scanned:${location.host}`]: response.groups });
+          }
+          return response;
+        } finally {
+          activeExpandJob = null;
+        }
       }
       case "EXPAND_SELECTED_COURSES": {
         const selectedGroupKeys = Array.isArray(message.payload?.selectedGroupKeys)
@@ -118,6 +136,11 @@
         }
         showCourseCalendar(courses);
         return { ok: true, count: courses.length };
+      }
+      case "CLOSE_CALENDAR": {
+        calendarPreview?.panel.remove();
+        calendarPreview = null;
+        return { ok: true };
       }
       case "UPDATE_CALENDAR": {
         const courses = Array.isArray(message.payload?.courses) ? message.payload.courses : [];
@@ -159,17 +182,19 @@
   }
 
   function startExpandJob(scope, options = {}) {
+    ensureSessionActive();
     if (activeExpandJob) {
-      return {
-        ok: true,
-        accepted: true,
-        message: "已有展开爬取任务在运行，请等待结果更新。"
-      };
+      return { ok: false, error: "正在读取课程，请等待当前任务结束" };
     }
 
     activeExpandJob = (async () => {
       try {
+        // Acknowledge the task before sending progress or a fast error.
+        await sleep(0);
         let result = await expandDetailsAndBuildResult(document.body, scope, options);
+        if (!result.courses.length) {
+          throw new Error("未读到教学班，已保留上次结果。请在课程列表加载完成后重试。");
+        }
         if (options.accumulateSelected) {
           result = await mergeAccumulatedSelectedResult(result);
         }
@@ -198,16 +223,14 @@
   }
 
   function startExpandAllPagesJob(selectedGroupKeys, options = {}) {
+    ensureSessionActive();
     if (activeExpandJob) {
-      return {
-        ok: true,
-        accepted: true,
-        message: "已有展开爬取任务正在运行，请等待结果更新。"
-      };
+      return { ok: false, error: "正在读取课程，请等待当前任务结束" };
     }
 
     activeExpandJob = (async () => {
       try {
+        await sleep(0);
         const result = await expandSelectedCoursesAcrossPages(selectedGroupKeys, options);
         await saveResult(result);
         notifyPopup(result);
@@ -234,10 +257,11 @@
     const maxPages = normalizePageLimit(options.maxPages);
     const pageDelayMs = normalizePageDelay(options.pageDelayMs);
     const pattern = compileCourseRegex(options.courseRegex);
+    await preparePageScan(pageDelayMs);
 
     while (pages < maxPages) {
       const pageKey = pageSignature();
-      if (visitedPages.has(pageKey)) {
+      if (!pageKey || visitedPages.has(pageKey)) {
         break;
       }
       visitedPages.add(pageKey);
@@ -250,25 +274,14 @@
       result = mergePageResults(result, pageResult);
       pages += 1;
 
-      const next = findNextPageControl();
-      if (!next) {
-        break;
-      }
-      ensureSessionActive();
-      notifyProgress(`已完成第 ${pages} 页，限速等待后继续翻页...`);
-      await politeWait(pageDelayMs);
-      dispatchMouseClick(next);
-      if (!await waitForPageChange(pageKey)) {
-        break;
-      }
-      ensureSessionActive();
+      if (pages >= maxPages || !await advancePage(pageKey, pages, pageDelayMs)) break;
     }
 
     if (result) {
-    if (pattern) {
-      result.courses = result.courses.filter((course) => pattern.test([course.courseName, course.courseNumber, course.courseCategory, course.rawText].filter(Boolean).join("\n")));
-      result.count = result.courses.length;
-    }
+      if (pattern) {
+        result.courses = result.courses.filter((course) => pattern.test([course.courseName, course.courseNumber, course.courseCategory, course.rawText].filter(Boolean).join("\n")));
+        result.count = result.courses.length;
+      }
       result.returnedToFirstPage = await returnToFirstPage(Math.max(500, Math.round(pageDelayMs * 0.55)));
       result.closedExpandedCount = await closeAllExpandedCourseDetails();
     }
@@ -280,12 +293,12 @@
   }
 
   async function closeAllExpandedCourseDetails() {
-    const rows = [...document.querySelectorAll(".cv-row[coursenumber]")]
+    const rows = [...document.querySelectorAll(".cv-body > .cv-row")]
       .filter((row) => isVisible(row) && isCourseRowVisiblyExpanded(row));
     let closed = 0;
     for (const row of rows) {
       const control = row.querySelector(":scope > .cv-class, .cv-class");
-      if (!control || !isVisible(control) || !isCourseRowVisiblyExpanded(row)) {
+      if (!control || !isTeachingClassTrigger(control) || !isVisible(control) || !isCourseRowVisiblyExpanded(row)) {
         continue;
       }
       clickElementSafely(control);
@@ -323,155 +336,226 @@
   }
 
   function coursesToCalendarEvents(courses) {
-    return (courses || []).flatMap((course) => parseCalendarSessions(course.time || "").map((session) => ({
-      courseName: course.courseName || "未命名课程",
-      teacher: course.teacher || "",
-      credits: course.credits || "",
-      weeks: session.weeks || course.weeks || "",
-      time: course.time || "",
-      day: session.day,
-      start: session.start,
-      end: session.end
-    })));
+    return (courses || []).flatMap((course) =>
+      CourseScheduler.parseSchedule(course.time, course.weeks, course.sections).map((session) => ({
+        ...session,
+        courseName: course.courseName || "未命名课程",
+        teacher: course.teacher || "",
+        credits: course.credits || "",
+        weeks: CourseScheduler.weekMaskLabel(session.weekMask),
+        time: course.time || ""
+      }))
+    );
   }
 
-  function parseCalendarSessions(value) {
-    const chunks = String(value || "")
-      .replace(/\u00a0/g, " ")
-      .replace(/\r/g, "\n")
-      .split(/[；;\n]+/)
-      .map((chunk) => chunk.replace(/^\s*[·•]\s*/, "").trim())
-      .filter(Boolean);
-    const sessions = [];
-    let pendingWeeks = "";
-    for (const chunk of chunks) {
-      const weekMatches = [...chunk.matchAll(/(\d{1,2})(?:\s*[-~至到–—]\s*(\d{1,2}))?\s*周/g)];
-      const weeks = weekMatches.map((match) => match[2] ? `${match[1]}-${match[2]}周` : `${match[1]}周`).join("、");
-      const dayMatch = chunk.match(/(?:星期|周|礼拜)([一二三四五六日天七])/);
-      const sectionMatch = chunk.match(/(?:第\s*)?(\d{1,2})(?:\s*[-~至到–—]\s*(\d{1,2}))?\s*节/);
-      if (!dayMatch || !sectionMatch) {
-        if (weeks) {
-          pendingWeeks = pendingWeeks ? `${pendingWeeks}、${weeks}` : weeks;
-        }
-        continue;
-      }
-      const dayMap = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7, 七: 7 };
-      const start = Number(sectionMatch[1]);
-      const end = Number(sectionMatch[2] || sectionMatch[1]);
-      sessions.push({
-        day: dayMap[dayMatch[1]],
-        start,
-        end,
-        weeks: [pendingWeeks, weeks].filter(Boolean).join("、")
-      });
-      pendingWeeks = "";
-    }
-    return sessions;
-  }
+  let calendarPreview = null;
 
   function showCourseCalendar(courses) {
-    document.getElementById("course-scraper-web-preview")?.remove();
-    document.getElementById("course-scraper-calendar")?.remove();
+    if (!calendarPreview?.panel.isConnected) {
+      document.getElementById("course-scraper-web-preview")?.remove();
+      document.getElementById("course-scraper-calendar")?.remove();
+      calendarPreview = createCalendarPreview();
+    }
+    calendarPreview.update(courses);
+  }
+
+  function createCalendarPreview() {
     const panel = document.createElement("section");
     panel.id = "course-scraper-calendar";
-    panel.style.cssText = [
-      "position:fixed", "z-index:2147483647", "top:12px", "left:12px",
-      "width:clamp(320px,calc(100vw - 660px),840px)", "min-height:280px", "max-height:94vh", "overflow:auto", "resize:both", "padding:16px",
-      "border:1px solid #cfd8e8", "border-radius:10px", "background:#fff", "box-shadow:0 14px 42px rgba(20,35,65,.26)",
-      "font:13px/1.35 system-ui,-apple-system,Segoe UI,sans-serif", "color:#172033"
-    ].join(";");
+    panel.setAttribute("aria-label", "我的课表");
+    panel.style.cssText = `
+      all:initial;position:fixed;z-index:2147483647;top:12px;left:12px;box-sizing:border-box;
+      width:clamp(340px,calc(100vw - 580px),960px);height:min(840px,calc(100vh - 24px));
+      min-width:min(320px,calc(100vw - 24px));max-width:calc(100vw - 24px);
+      min-height:min(210px,calc(100vh - 24px));max-height:calc(100vh - 24px);
+      display:flex;flex-direction:column;overflow:hidden;resize:both;
+      background:#fff;border:1px solid #d4e1df;border-radius:16px;
+      box-shadow:0 16px 50px #102f3930,0 3px 10px #102f3912;color-scheme:light;
+      color:#15332f;font:13px/1.45 system-ui,"Microsoft YaHei",sans-serif;
+    `;
+    const shadow = panel.attachShadow({ mode: "closed" });
+    const style = document.createElement("style");
+    style.textContent = `
+      * { box-sizing:border-box }
+      header { display:flex; align-items:center; gap:8px; padding:13px 14px; border-bottom:1px solid #dce6e4 }
+      h2 { font-size:17px; line-height:1.35; margin:0; letter-spacing:.02em }
+      .summary { font-size:12px; margin-top:2px; color:#536c68 }
+      button, select { height:32px; color:#244640; font:inherit; border:1px solid #cadbd7; background:white;
+        border-radius:8px; cursor:pointer }
+      select { margin-left:auto; padding:0 6px; background:#eff9f6; color:#086b5e; font-weight:600 }
+      button { display:grid; place-content:center; width:32px; font-size:21px; line-height:1 }
+      button:hover,select:hover { background:#ddf3ed; border-color:#87bbae }
+      :focus-visible { outline:2px solid #087c6d; outline-offset:1px }
+      .viewport { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin;
+        scrollbar-color:#acc6bf transparent }
+      .viewport:focus-visible { outline-offset:-2px }
+      .grid { display:grid; min-height:100%; width:min-content; min-width:100%; background:#fff; isolation:isolate }
+      .weekday,.period,.slot { display:grid; place-items:center; border-right:1px solid #e4edea;
+        border-bottom:1px solid #e4edea }
+      .weekday,.period { position:sticky; z-index:2; font-size:12px; font-weight:600; color:#45615b; background:#f5f9f8 }
+      .weekday { top:0 }
+      .weekend { color:#087c6d; background:#ecf7f3 }
+      .period { left:0; font-variant-numeric:tabular-nums }
+      .corner { left:0; z-index:3 }
+      .pair { background:#fafcfb }
+      .course { z-index:1; margin:2px; padding:4px; border-radius:7px; border-left:3px solid var(--accent);
+        background:var(--tint); font-size:11px; overflow-wrap:anywhere; color:#37534e }
+      .course strong { display:block; color:#15332f; font-size:12px; font-weight:650 }
+      .weeks { color:var(--accent); font-weight:600; margin-top:2px }
+    `;
 
-    const header = document.createElement("div");
-    header.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;font-weight:700;font-size:17px";
-    const title = document.createElement("span");
+    const header = document.createElement("header");
+    const heading = document.createElement("div");
+    const title = document.createElement("h2");
     title.textContent = "我的课表";
+    const summary = document.createElement("div");
+    summary.className = "summary";
+    summary.setAttribute("aria-live", "polite");
+    heading.append(title, summary);
+    const week = document.createElement("select");
+    week.setAttribute("aria-label", "选择教学周");
+    week.add(new Option("全部周次", "0"));
+    for (let i = 1; i <= 30; i += 1) {
+      week.add(new Option(`第 ${i} 周`, String(i)));
+    }
     const close = document.createElement("button");
     close.type = "button";
-    close.textContent = "关闭";
-    close.style.cssText = "border:1px solid #dfe3eb;border-radius:6px;background:#fff;padding:5px 12px;cursor:pointer;color:#38435a";
-    close.addEventListener("click", () => panel.remove());
-    header.append(title, close);
-
-    const grid = document.createElement("div");
-    grid.style.cssText = "display:grid;grid-template-columns:54px repeat(7,minmax(104px,1fr));grid-auto-rows:52px;min-width:790px;border-top:1px solid #d9e1ee;border-left:1px solid #d9e1ee;background:#fff";
-    const headers = ["节次", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
-    for (const label of headers) {
-      const cell = document.createElement("div");
-      cell.textContent = label;
-      const headerIndex = headers.indexOf(label);
-      cell.style.cssText = `grid-column:${headerIndex + 1};grid-row:1;display:flex;align-items:center;justify-content:center;padding:5px;background:#eef4fc;border-right:1px solid #d9e1ee;border-bottom:1px solid #d9e1ee;font-weight:650;color:#38435a`;
-      grid.append(cell);
-    }
-    for (let period = 1; period <= 14; period += 1) {
-      const label = document.createElement("div");
-      label.textContent = `${period <= 6 ? "上午" : period <= 10 ? "下午" : "晚上"}\n${period}`;
-      label.style.cssText = `grid-column:1;grid-row:${period + 1};display:flex;align-items:center;justify-content:center;white-space:pre-line;text-align:center;background:#f5f7fb;border-right:1px solid #d9e1ee;border-bottom:1px solid #d9e1ee;color:#526078`;
-      grid.append(label);
-      for (let day = 1; day <= 7; day += 1) {
-        const empty = document.createElement("div");
-        empty.style.cssText = `grid-column:${day + 1};grid-row:${period + 1};border-right:1px solid #d9e1ee;border-bottom:1px solid #d9e1ee;background:#fff`;
-        grid.append(empty);
-      }
-    }
-
-    const colors = ["#e8f1ff", "#eaf8f1", "#fff3df", "#f5ebff", "#ffecee", "#e7f8f7"];
-    courses.forEach((course, index) => {
-      const day = Number(course.day);
-      const start = Number(course.start);
-      const end = Number(course.end);
-      if (day < 1 || day > 7 || start < 1 || end < start || end > 14) {
-        return;
-      }
-      const event = document.createElement("div");
-      event.style.cssText = [
-        `grid-column:${day + 1}`, `grid-row:${start + 1} / ${end + 2}`, "z-index:2", "margin:3px", "padding:5px",
-        "overflow:hidden", "border:1px solid #c8d5e8", "border-radius:5px", `background:${colors[index % colors.length]}`,
-        "color:#172033", "font-size:12px", "line-height:1.35", "box-shadow:0 1px 2px rgba(20,35,65,.08)"
-      ].join(";");
-      const name = document.createElement("strong");
-      name.textContent = course.courseName || "未命名课程";
-      name.style.display = "block";
-      const detail = document.createElement("span");
-      detail.textContent = [course.weeks, course.teacher, course.time, course.credits ? `${course.credits}学分` : ""]
-        .filter(Boolean)
-        .join("\n");
-      detail.style.cssText = "display:block;white-space:pre-line;margin-top:2px";
-      event.append(name, detail);
-      grid.append(event);
+    close.textContent = "×";
+    close.title = "关闭课表";
+    close.setAttribute("aria-label", close.title);
+    close.addEventListener("click", () => {
+      panel.remove();
+      calendarPreview = null;
     });
+    header.append(heading, week, close);
 
-    panel.append(header, grid);
-    document.body.append(panel);
+    const viewport = document.createElement("div");
+    viewport.className = "viewport";
+    viewport.tabIndex = 0;
+    viewport.setAttribute("role", "region");
+    viewport.setAttribute("aria-label", "每周课程安排");
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    viewport.append(grid);
+    shadow.append(style, header, viewport);
+    document.documentElement.append(panel);
+
+    // Keep the panel and controls mounted so changing plans preserves size and week.
+    let events = [];
+    function render() {
+      const selectedWeek = Number(week.value);
+      const visible = events.filter((event) =>
+        !selectedWeek || !event.weekMask || event.weekMask & (1 << (selectedWeek - 1))
+      );
+      const names = new Set(visible.map((event) => event.courseName));
+      const days = new Set(visible.map((event) => event.day));
+      summary.textContent = visible.length
+        ? `${names.size} 门课 · ${days.size} 天有课`
+        : selectedWeek ? "本周无课" : "暂无上课安排";
+      renderCalendarGrid(grid, visible);
+    }
+    week.addEventListener("change", render);
+    return {
+      panel,
+      update(courses) {
+        events = courses.filter(({ day, start, end }) => [day, start, end].every(Number.isInteger)
+          && day >= 1 && day <= 7 && start >= 1 && end >= start && end <= 30);
+        render();
+      }
+    };
+  }
+
+  function renderCalendarGrid(grid, courses) {
+    grid.replaceChildren();
+    const periods = courses.reduce((max, course) => Math.max(max, course.end), 15);
+    function cell(className, column, row, label = "") {
+      const node = document.createElement("div");
+      node.className = className;
+      node.style.gridColumn = String(column);
+      node.style.gridRow = String(row);
+      node.textContent = label;
+      grid.append(node);
+      return node;
+    }
+    cell("weekday corner", 1, 1, "节次");
+    for (let period = 1; period <= periods; period += 1) {
+      cell("period", 1, period + 1, String(period).padStart(2, "0"));
+    }
+
+    let column = 2;
+    const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    weekdays.forEach((weekday, index) => {
+      // In the all-weeks view, odd/even or partially overlapping sessions need separate lanes.
+      const laneEnds = [];
+      const sessions = courses.filter((course) => course.day === index + 1)
+        .sort((a, b) => a.start - b.start || a.end - b.end);
+      for (const course of sessions) {
+        const freeLane = laneEnds.findIndex((end) => end < course.start);
+        const lane = freeLane < 0 ? laneEnds.length : freeLane;
+        laneEnds[lane] = course.end;
+        const card = cell("course", column + lane, `${course.start + 1} / ${course.end + 2}`);
+        fillCalendarCard(card, course, weekday);
+      }
+      const width = laneEnds.length || 1;
+      const range = `${column} / span ${width}`;
+      cell(index >= 5 ? "weekday weekend" : "weekday", range, 1, weekday);
+      for (let period = 1; period <= periods; period += 1) {
+        cell((period - 1) % 4 < 2 ? "slot" : "slot pair", range, period + 1);
+      }
+      column += width;
+    });
+    grid.style.gridTemplateColumns = `38px repeat(${column - 2}, minmax(80px, 1fr))`;
+    grid.style.gridTemplateRows = `34px repeat(${periods}, minmax(35px, auto))`;
+  }
+
+  function fillCalendarCard(card, course, weekday) {
+    const palette = [
+      ["#087364", "#def5ee"], ["#355ca0", "#e5eeff"], ["#77509b", "#f2eaff"],
+      ["#8a5314", "#fff1d7"], ["#9a4665", "#ffe8f0"], ["#486e29", "#eaf5dc"]
+    ];
+    const name = course.courseName || "未命名课程";
+    let hash = 0;
+    for (const char of name) {
+      hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+    }
+    const [accent, tint] = palette[hash % palette.length];
+    card.style.setProperty("--accent", accent);
+    card.style.setProperty("--tint", tint);
+    const heading = document.createElement("strong");
+    heading.textContent = name;
+    const weeks = document.createElement("div");
+    weeks.className = "weeks";
+    weeks.textContent = course.weeks || CourseScheduler.weekMaskLabel(course.weekMask);
+    card.append(heading, weeks);
+    if (course.teacher) {
+      card.append(document.createTextNode(course.teacher));
+    }
+    const range = course.start === course.end ? course.start : `${course.start}–${course.end}`;
+    card.title = [name, `${weekday} 第 ${range} 节`, weeks.textContent, course.teacher,
+      course.credits ? `${course.credits} 学分` : "", course.time].filter(Boolean).join("\n");
   }
 
   async function expandDetailsAndBuildResult(root, scope, options = {}) {
-    let selectedGroupKeys = Array.isArray(options.selectedGroupKeys) ? new Set(options.selectedGroupKeys) : null;
-    const directPublicCourses = extractPublicElectiveTableCourses(root);
+    const selectedGroupKeys = Array.isArray(options.selectedGroupKeys) ? new Set(options.selectedGroupKeys) : null;
+    const directPublicCourses = selectedGroupKeys ? [] : extractPublicElectiveTableCourses(root);
     if (directPublicCourses.length) {
-      const pageResult = buildResult(root, scope);
       return {
-        ...pageResult,
-        scope,
-        count: directPublicCourses.length,
+        ...buildDirectPublicResult(directPublicCourses, scope),
         expandedCount: 0,
-        detailCourseCount: directPublicCourses.length,
-        accumulatedSelection: Boolean(selectedGroupKeys),
-        processedGroupKeys: selectedGroupKeys ? [...selectedGroupKeys] : [],
-        courses: directPublicCourses
+        detailCourseCount: directPublicCourses.length
       };
     }
+    if (options.quiet && !scanCourseGroups(root).length) {
+      throw new Error("请先打开课程列表，再开启自动读取");
+    }
     const controls = findCourseDetailControls(root)
+      .filter((control) => !options.quiet || isTeachingClassTrigger(control))
       .filter((control) => !selectedGroupKeys || selectedGroupKeys.has(courseGroupKeyFromControl(control)))
       .slice(0, MAX_DETAIL_CLICKS);
     const detailCourses = [];
     let expandedCount = 0;
 
-    const noSelectedControls = Boolean(options.skipMissingSelected && selectedGroupKeys && controls.length === 0);
-    if (noSelectedControls) {
-      selectedGroupKeys = null;
-    }
-
-    if (selectedGroupKeys && controls.length === 0) {
+    if (selectedGroupKeys && !options.skipMissingSelected && controls.length === 0) {
       throw new Error("没有找到已勾选的大类，请重新读取课程大类后再试");
     }
 
@@ -481,27 +565,27 @@
 
     for (let index = 0; index < controls.length; index += 1) {
       const control = controls[index];
-      if (!isConnectedElement(control) || !isVisible(control)) {
+      if (!isCourseDetailControl(control)) {
         continue;
       }
 
       const openerCourse = parseCourseFromControlContext(control);
+      if (!options.quiet) {
+        notifyProgress(`正在读取课程详情 ${index + 1}/${controls.length}...`);
+      }
       if (isAlreadyExpanded(control)) {
-        const expandedRow = control.closest?.(".cv-row[coursenumber]");
-        if (expandedRow) {
-          detailCourses.push(...extractSzuTeachingClassCards(expandedRow, openerCourse));
+        const expandedRow = control.closest?.(".cv-row");
+        if (expandedRow && isTeachingClassTrigger(control)) {
+          const detail = await waitForDetail(control, "");
+          if (detail.container) detailCourses.push(...extractSzuTeachingClassCards(detail.container, openerCourse));
         }
         continue;
-      }
-
-      if (!options.quiet) {
-        notifyProgress(`正在展开课程详情 ${expandedCount + 1}/${controls.length}...`);
       }
 
       const detail = await openCourseDetail(control);
       expandedCount += 1;
 
-      const extracted = extractCoursesFromDetail(detail, openerCourse);
+      const extracted = detail?.kind === "none" ? [] : extractCoursesFromDetail(detail, openerCourse);
       detailCourses.push(...extracted);
 
       if (detail?.kind === "modal" && detail.container) {
@@ -516,8 +600,8 @@
     }
 
     await sleep(220);
-    const pageResult = buildResult(root, scope);
-    const courses = dedupeCourses(noSelectedControls ? [] : selectedGroupKeys ? detailCourses : detailCourses.length ? detailCourses : pageResult.courses);
+    const pageResult = selectedGroupKeys || detailCourses.length || options.quiet ? resultMetadata(scope) : buildResult(root, scope);
+    const courses = dedupeCourses(pageResult.courses || detailCourses);
 
     return {
       ...pageResult,
@@ -527,7 +611,7 @@
       detailCourseCount: detailCourses.length,
       accumulatedSelection: Boolean(selectedGroupKeys),
       processedGroupKeys: selectedGroupKeys
-        ? [...new Set(controls.map(courseGroupKeyFromControl).filter(Boolean))]
+        ? [...new Set(courses.map((course) => groupKey(course.courseNumber, course.courseName)).filter(Boolean))]
         : [],
       courses
     };
@@ -536,12 +620,18 @@
   async function mergeAccumulatedSelectedResult(result) {
     const hostKey = resultKeyForHost(location.host);
     const data = await storageGet([hostKey, LAST_RESULT_KEY]);
-    const existing = data[hostKey] || data[LAST_RESULT_KEY];
+    const existing = data[hostKey] || (getResultHost(data[LAST_RESULT_KEY]) === location.host ? data[LAST_RESULT_KEY] : null);
     if (!existing?.accumulatedSelection) {
       return result;
     }
 
-    const courses = dedupeCourses([...(existing.courses || []), ...(result.courses || [])]);
+    const replaced = new Set(result.processedGroupKeys || []);
+    // Old versions didn't keep course numbers on teaching-class cards.
+    const replacedNames = new Set(result.courses.map((course) => groupKey("", course.courseName)));
+    const remaining = (existing.courses || []).filter((course) => course.courseNumber
+      ? !replaced.has(groupKey(course.courseNumber, course.courseName))
+      : !replacedNames.has(groupKey("", course.courseName)));
+    const courses = dedupeCourses([...remaining, ...(result.courses || [])]);
     return {
       ...result,
       scope: "跨页累计勾选大类爬取",
@@ -549,6 +639,25 @@
       expandedCount: Number(existing.expandedCount || 0) + Number(result.expandedCount || 0),
       processedGroupKeys: [...new Set([...(existing.processedGroupKeys || []), ...(result.processedGroupKeys || [])])],
       courses
+    };
+  }
+
+  function getResultHost(result) {
+    try {
+      return new URL(result.url).host;
+    } catch {
+      return "";
+    }
+  }
+
+  // SZU puts a login token in the query. Only the origin is needed to scope the cache.
+  function resultMetadata(scope) {
+    return {
+      version: VERSION,
+      scope,
+      url: location.origin,
+      title: document.title,
+      scrapedAt: new Date().toISOString()
     };
   }
 
@@ -564,11 +673,7 @@
     ]);
 
     return {
-      version: VERSION,
-      scope,
-      url: location.href,
-      title: document.title,
-      scrapedAt: new Date().toISOString(),
+      ...resultMetadata(scope),
       count: courses.length,
       courses
     };
@@ -584,16 +689,17 @@
         }
         const rawText = getElementText(row);
         const numberText = getFirstText(row, [".cv-number-col"]);
-        const courseNumber = oneLine(numberText).match(/\d{6,}(?:\[\d+\])?/)?.[0] || "";
+        const { courseNumber, classNumber } = parseCourseNumber(numberText);
         const courseTotalNumber = cleanValue(getFirstText(row, [".cv-courseTotalNumber"]));
         const courseName = cleanValue((getFirstText(row, [".cv-title-col"]) || "").replace(/\s*\[冲突\]\s*$/, ""));
-        const time = cleanValue(getFirstText(row, [".cv-time-col"]));
+        const time = cleanTime(getFirstText(row, [".cv-time-col"]));
         if (!courseName || !time) {
           continue;
         }
         courses.push(normalizeCourse({
           courseName,
           courseNumber,
+          classNumber,
           courseTotalNumber,
           sections: findSections(time),
           credits: cleanValue(getFirstText(row, [".cv-credit-col"])),
@@ -630,16 +736,17 @@
       for (let rowIndex = headerIndex + 1; rowIndex < rows.length; rowIndex += 1) {
         const row = rows[rowIndex];
         const courseName = cleanValue(row[nameColumn] || "");
-        const time = cleanValue(row[timeColumn] || "");
+        const time = cleanTime(row[timeColumn] || "");
         if (!courseName || !time || looksLikeHeaderRow(row)) {
           continue;
         }
         const numberText = oneLine(row[numberColumn] || "");
-        const courseNumber = numberText.match(/\d{6,}/)?.[0] || "";
+        const { courseNumber, classNumber } = parseCourseNumber(numberText);
         const rawText = uniqueValues(row.filter((value) => !isDetailActionText(value))).join("\n");
         courses.push(normalizeCourse({
           courseName,
           courseNumber,
+          classNumber,
           sections: findSections(time),
           credits: cleanValue(row[creditColumn] || ""),
           teacher: cleanValue(row[teacherColumn] || ""),
@@ -656,16 +763,14 @@
   }
 
   function buildDirectPublicResult(courses, scope) {
+    const uniqueCourses = dedupeCourses(courses);
     return {
-      version: VERSION,
-      scope,
-      url: location.href,
-      title: document.title,
-      scrapedAt: new Date().toISOString(),
-      count: courses.length,
+      ...resultMetadata(scope),
+      count: uniqueCourses.length,
+      directPublic: true,
       accumulatedSelection: false,
       processedGroupKeys: [],
-      courses: dedupeCourses(courses)
+      courses: uniqueCourses
     };
   }
 
@@ -673,9 +778,9 @@
     const groups = [];
     const seen = new Set();
     for (const currentRoot of getQueryableRoots(root)) {
-      const rows = currentRoot.querySelectorAll?.(".cv-list .cv-body > .cv-row[coursenumber], .cv-body > .cv-row[coursenumber]") || [];
+      const rows = currentRoot.querySelectorAll?.(".cv-body > .cv-row") || [];
       for (const row of rows) {
-        if (!isVisible(row) || row.closest(".cv-course-table")) {
+        if (!isVisible(row) || row.closest(".cv-course-table") || !row.querySelector(":scope > .cv-class")) {
           continue;
         }
         const course = parseStructuredCourseRow(row, null);
@@ -694,7 +799,8 @@
           courseCategory: course.courseCategory,
           courseNature: course.courseNature,
           classCount: cleanValue(getFirstText(row, [":scope > .cv-class", ".cv-class"])),
-          courseNumber: cleanValue(row.getAttribute("coursenumber") || getFirstText(row, [":scope > .cv-num", ".cv-num"]))
+          courseTotalNumber: course.courseTotalNumber,
+          courseNumber: course.courseNumber
         });
       }
     }
@@ -709,15 +815,16 @@
     const maxPages = normalizePageLimit(options.maxPages);
     const pageDelayMs = normalizePageDelay(options.pageDelayMs);
     const pattern = compileCourseRegex(options.courseRegex);
+    await preparePageScan(pageDelayMs);
 
     while (pages < maxPages) {
       const pageKey = pageSignature();
-      if (visitedPages.has(pageKey)) {
+      if (!pageKey || visitedPages.has(pageKey)) {
         break;
       }
       visitedPages.add(pageKey);
       for (const course of extractPublicElectiveTableCourses(document.body)) {
-        const key = [course.courseNumber, course.courseName, course.teacher, course.time].join("|").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
+        const key = publicCourseKey(course);
         if (!pattern || pattern.test([course.courseName, course.courseNumber, course.courseCategory, course.rawText].filter(Boolean).join("\n"))) {
           allDirectCourses.set(key, course);
         }
@@ -729,21 +836,10 @@
       }
       pages += 1;
 
-      const next = findNextPageControl();
-      if (!next) {
-        break;
-      }
-      ensureSessionActive();
-      notifyProgress(`已完成第 ${pages} 页，限速等待后继续翻页...`);
-      await politeWait(pageDelayMs);
-      dispatchMouseClick(next);
-      const changed = await waitForPageChange(pageKey);
-      if (!changed) {
-        break;
-      }
-      ensureSessionActive();
+      if (pages >= maxPages || !await advancePage(pageKey, pages, pageDelayMs)) break;
     }
 
+    if (!pages) throw new Error("未识别到课程列表，请等待列表加载完成后重试");
     const returnedToFirstPage = await returnToFirstPage(Math.max(1000, Math.round(pageDelayMs * 0.55)));
 
     return {
@@ -756,17 +852,19 @@
     };
   }
 
-  function findNextPageControl() {
-    const publicNext = document.getElementById("publicDown");
-    if (extractPublicElectiveTableCourses(document.body).length && publicNext && isVisible(publicNext) && !isDisabledControl(publicNext)) {
-      return publicNext;
+  async function advancePage(pageKey, pages, pageDelayMs) {
+    const next = findPageControl("next");
+    if (!next) return false;
+    ensureSessionActive();
+    const page = readPageInfo(next);
+    notifyProgress(`已读取第 ${pages} 页，正在准备翻页…`);
+    await politeWait(pageDelayMs);
+    const changed = dispatchPageClick(next, "next") && await waitForPageChange(pageKey);
+    // Do not replace a complete cached result when a known next page failed to load.
+    if (!changed && page && page.current < page.total) {
+      throw new Error(`第 ${page.current + 1} 页未加载，已保留上次结果。请稍后重试。`);
     }
-    const candidates = [...document.querySelectorAll("a,button,[role='button'],li,span")];
-    return candidates
-      .filter((node) => isVisible(node) && !isDisabledControl(node))
-      .map((node) => ({ node, marker: [node.innerText, node.getAttribute("aria-label"), node.getAttribute("title"), node.className].filter(Boolean).join(" ").trim() }))
-      .filter(({ marker }) => /下一页|下一頁|下页|next\s*page|next|›|»/i.test(marker))
-      .sort((a, b) => a.marker.length - b.marker.length)[0]?.node || null;
+    return changed;
   }
 
   function normalizePageLimit(value) {
@@ -787,9 +885,8 @@
   }
 
   function ensureSessionActive() {
-    const url = String(location.href || "");
-    const hasPassword = Boolean(document.querySelector("input[type='password']"));
-    if (hasPassword || /login|authserver|cas\/login/i.test(url)) {
+    const hasPassword = [...document.querySelectorAll("input[type='password']")].some(isVisible);
+    if (hasPassword || /login|authserver|cas\/login/i.test(location.pathname)) {
       throw new Error("检测到登录已失效，自动爬取已停止，请重新登录后降低速度重试");
     }
   }
@@ -806,31 +903,65 @@
     }
   }
 
-  function findPreviousPageControl() {
-    const publicPrevious = document.getElementById("publicUp");
-    if (extractPublicElectiveTableCourses(document.body).length && publicPrevious && isVisible(publicPrevious) && !isDisabledControl(publicPrevious)) {
-      return publicPrevious;
+  function findPageControl(direction) {
+    for (const prefix of ["recommend", "public"]) {
+      const control = document.getElementById(prefix + (direction === "next" ? "Down" : "Up"));
+      if (control && isVisible(control)) {
+        return canReadControl(control) && !atPageBoundary(control, direction) ? control : null;
+      }
     }
-    const candidates = [...document.querySelectorAll("a,button,[role='button'],li,span")];
-    return candidates
-      .filter((node) => isVisible(node) && !isDisabledControl(node))
-      .map((node) => ({ node, marker: [node.innerText, node.getAttribute("aria-label"), node.getAttribute("title"), node.className].filter(Boolean).join(" ").trim() }))
-      .filter(({ marker }) => /上一页|上一頁|上页|previous\s*page|prev|‹|«/i.test(marker))
-      .sort((a, b) => a.marker.length - b.marker.length)[0]?.node || null;
+    const candidates = document.querySelectorAll("a,button,[role='button'],li,span");
+    return [...candidates].find((node) => isPageControl(node, direction) && canReadControl(node) && !atPageBoundary(node, direction)) || null;
+  }
+
+  function readPageInfo(node) {
+    let parent = node.parentElement;
+    for (let depth = 0; parent && depth < 3 && parent !== document.body; depth++, parent = parent.parentElement) {
+      const text = oneLine(parent.innerText || parent.textContent).replace(/\s+/g, "");
+      const match = text.match(/共(\d+)页(?:数据)?[,，]?当前第(\d+)页/);
+      if (match) return { total: Number(match[1]), current: Number(match[2]) };
+    }
+    return null;
+  }
+
+  function atPageBoundary(node, direction) {
+    // The SZU pager leaves both anchors enabled even on the first/last page.
+    const page = readPageInfo(node);
+    return page && (direction === "next" ? page.current >= page.total : page.current <= 1);
+  }
+
+  function isPageControl(node, direction) {
+    const next = direction === "next";
+    if (["recommend", "public"].some((prefix) => node.id === prefix + (next ? "Down" : "Up"))) return true;
+    const label = next ? /^(?:下一?[页頁]|next(?:\s*page)?|›|»)$/i : /^(?:上一?[页頁]|prev(?:ious)?(?:\s*page)?|‹|«)$/i;
+    const marker = next ? /(?:^|[-_\s])next(?:$|[-_\s])/i : /(?:^|[-_\s])prev(?:ious)?(?:$|[-_\s])/i;
+    return [node.textContent, node.getAttribute("aria-label"), node.title].some((text) => label.test(oneLine(text)))
+      || (marker.test(node.className) && Boolean(node.closest("[class*='pag' i], [role='navigation']")));
+  }
+
+  async function preparePageScan(pageDelayMs) {
+    ensureSessionActive();
+    if (!pageSignature()) throw new Error("未识别到课程列表，请等待列表加载完成后重试");
+    if (findPageControl("previous")) notifyProgress("正在返回第一页，随后从头读取课程…");
+    if (!await returnToFirstPage(pageDelayMs)) {
+      throw new Error("未能返回第一页，已保留上次结果。请手动回到第一页后重试。");
+    }
   }
 
   async function returnToFirstPage(delayMs = 1000) {
     for (let attempt = 0; attempt < 50; attempt += 1) {
-      const previous = findPreviousPageControl();
+      const previous = findPageControl("previous");
       if (!previous) {
-        return true;
+        // A disabled or missing previous link is not proof that we are on page one.
+        const anchors = document.querySelectorAll("#recommendUp,#recommendDown,#publicUp,#publicDown");
+        return ![...anchors].some((node) => isVisible(node) && readPageInfo(node)?.current > 1);
       }
       const before = pageSignature();
       ensureSessionActive();
       await politeWait(delayMs);
-      dispatchMouseClick(previous);
+      if (!dispatchPageClick(previous, "previous")) return false;
       if (!await waitForPageChange(before)) {
-        return true;
+        return false;
       }
       ensureSessionActive();
     }
@@ -838,53 +969,71 @@
   }
 
   function isDisabledControl(node) {
-    return node.hasAttribute("disabled") || node.getAttribute("aria-disabled") === "true"
-      || /disabled|禁用|不可用/i.test(String(node.className || ""));
+    return Boolean(node.closest("[disabled], [aria-disabled='true'], [class*='disabled' i], [inert]"))
+      || /禁用|不可用/i.test(String(node.className || ""));
   }
 
-  function dispatchMouseClick(node) {
-    const preventJavaScriptUrl = (event) => {
-      if (/^javascript:/i.test(String(node.getAttribute("href") || ""))) {
-        event.preventDefault();
-      }
-    };
-    node.addEventListener("click", preventJavaScriptUrl, { capture: true, once: true });
+  function canReadControl(node) {
+    if (!isConnectedElement(node) || !isVisible(node) || isDisabledControl(node)) return false;
+    if (node.closest("#course-scraper-calendar, [formaction], [type='submit'], form button:not([type='button'])")) return false;
+    const target = node.closest("a,button,[role='button'],[onclick]") || node;
+    for (const control of new Set([node, target])) {
+      if (DETAIL_CONTROL_NEGATIVE_RE.test(getControlText(control))) return false;
+      const action = [control.id, control.className, control.getAttribute("onclick"), control.getAttribute("href")].join(" ");
+      if (/submit|enroll|withdraw|(?:un|de)?selectCourse|(?:add|drop|choose|delete)Course/i.test(action)) return false;
+    }
+    return true;
+  }
+
+  function dispatchPageClick(node, direction) {
+    ensureSessionActive();
+    if (!isPageControl(node, direction) || !canReadControl(node) || atPageBoundary(node, direction)) return false;
+    node.addEventListener("click", (event) => event.preventDefault(), { capture: true, once: true });
     node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+    return true;
   }
 
   function pageSignature() {
     const groups = scanCourseGroups(document.body);
     const publicCourses = extractPublicElectiveTableCourses(document.body);
-    const active = [...document.querySelectorAll(".active,.current,.bh-pagination-current,[aria-current='page']")]
-      .map((node) => cleanValue(node.innerText || node.textContent || "")).filter(Boolean).join("|");
-    const publicKey = publicCourses.map((course) => [course.courseName, course.teacher, course.time].join("|")).join("||");
-    return `${active}||${groups.map((group) => group.key).join("|")}||${publicKey}`;
+    // The active page marker changes before the AJAX response and expanded rows
+    // can have their own active state. Only compare the actual course list.
+    return [...groups.map((group) => group.key), ...publicCourses.map(publicCourseKey)].join("||");
+  }
+
+  function publicCourseKey(course) {
+    return [course.courseNumber, course.courseTotalNumber, course.classNumber, course.courseName, course.teacher, course.time]
+      .join("|").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
   }
 
   async function waitForPageChange(previousSignature) {
-    for (let attempt = 0; attempt < 15; attempt += 1) {
-      await sleep(120);
-      if (pageSignature() !== previousSignature) {
-        return true;
-      }
+    let candidate = "";
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await sleep(160);
+      ensureSessionActive();
+      const signature = pageSignature();
+      if (signature && signature !== previousSignature && signature === candidate) return true;
+      candidate = signature;
     }
     return false;
   }
 
   function courseGroupKeyFromControl(control) {
-    const row = control.closest?.(".cv-row[coursenumber]");
+    const row = control.closest?.(".cv-row");
     return row ? courseGroupKeyFromRow(row, parseStructuredCourseRow(row, null)) : "";
   }
 
   function courseGroupKeyFromRow(row, course) {
-    const number = cleanValue(row.getAttribute?.("coursenumber") || "");
-    const name = cleanValue(course?.courseName || "");
-    return [number, name].filter(Boolean).join("|").toLocaleLowerCase("zh-CN");
+    return groupKey(course?.courseNumber || row.getAttribute?.("coursenumber"), course?.courseName);
+  }
+
+  function groupKey(number, name) {
+    return [cleanValue(number), cleanValue(name)].filter(Boolean).join("|").toLocaleLowerCase("zh-CN");
   }
 
   function findCourseDetailControls(root) {
     const selectors = [
-      ".cv-row[coursenumber] > .cv-class",
+      ".cv-row > .cv-class",
       "a",
       "button",
       "span.cv-detail",
@@ -920,7 +1069,7 @@
   }
 
   function isCourseDetailControl(element) {
-    if (!isElementNode(element) || !isVisible(element)) {
+    if (!isElementNode(element) || !canReadControl(element)) {
       return false;
     }
     if (String(element.id || "").startsWith("course-scraper")) {
@@ -936,28 +1085,23 @@
       return true;
     }
 
-    if (element.matches?.(".cv-detail") && element.closest(".cv-row[coursenumber]")?.querySelector(":scope > .cv-class")) {
+    if (element.closest(".cv-row")?.querySelector(":scope > .cv-class")) {
       return false;
     }
 
-    if (element.matches?.(".cv-detail, .cv-detail[data-num], [data-num].cv-detail") && hasLikelyCourseContext(element)) {
-      return true;
-    }
-
-    if (/(课程详情|教学班详情|查看详情|详情|明细|上课安排|授课安排)/.test(text)) {
-      return true;
-    }
-
-    return /(展开|查看)/.test(text) && hasLikelyCourseContext(element);
+    const label = oneLine(element.innerText || element.getAttribute("aria-label") || element.title);
+    return /^(?:课程详情|教学班详情|查看详情|详情|明细|上课安排|授课安排|展开|查看)$/.test(label)
+      && hasLikelyCourseContext(element);
   }
 
   function isTeachingClassTrigger(element) {
-    const row = element.closest?.(".cv-row[coursenumber]");
+    const row = element.closest?.(".cv-row");
     return Boolean(
       row &&
-      element.matches?.(":scope.cv-class, .cv-class") &&
+      element.matches?.(".cv-row > .cv-class") &&
+      (row.hasAttribute("coursenumber") || row.querySelector(":scope > .cv-num")) &&
       row.querySelector(":scope > .cv-course") &&
-      /^\d+$/.test(oneLine(element.textContent || ""))
+      /^[1-9]\d*$/.test(oneLine(element.textContent || ""))
     );
   }
 
@@ -987,64 +1131,36 @@
 
   function isAlreadyExpanded(element) {
     const text = getControlText(element);
-    const courseRow = element.closest?.(".cv-row[coursenumber]");
+    const courseRow = element.closest?.(".cv-row");
     return element.getAttribute("aria-expanded") === "true" ||
       /收起|已展开/.test(text) ||
       Boolean(courseRow && isCourseRowVisiblyExpanded(courseRow));
   }
 
   async function openCourseDetail(control) {
-    const beforeText = getElementText(document.body);
+    const beforeText = isTeachingClassTrigger(control) ? "" : getElementText(document.body);
     control.scrollIntoView?.({ block: "center", inline: "center" });
     await sleep(80);
-    clickElementSafely(control);
+    if (!isCourseDetailControl(control) || !clickElementSafely(control)) return { kind: "none" };
     return waitForDetail(control, beforeText);
   }
 
   function clickElementSafely(element) {
+    ensureSessionActive();
+    if (!canReadControl(element)) return false;
     const anchor = element.closest?.("a[href]");
-    let guard = null;
-    if (anchor && mayNavigate(anchor)) {
-      guard = (event) => {
-        event.preventDefault();
-      };
-      anchor.addEventListener("click", guard, { capture: true, once: true });
+    if (anchor) {
+      anchor.addEventListener("click", (event) => event.preventDefault(), { capture: true, once: true });
     }
 
     const view = element.ownerDocument?.defaultView || window;
     const rect = element.getBoundingClientRect?.();
     const clientX = rect ? rect.left + rect.width / 2 : 0;
     const clientY = rect ? rect.top + rect.height / 2 : 0;
-    const eventTypes = ["pointerover", "mouseover", "pointerenter", "pointerdown", "mousedown", "pointerup", "mouseup", "click"];
-    for (const type of eventTypes) {
-      const EventConstructor = type.startsWith("pointer") && view.PointerEvent ? view.PointerEvent : view.MouseEvent;
-      element.dispatchEvent(
-        new EventConstructor(type, {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          view,
-          button: 0,
-          buttons: type.endsWith("down") ? 1 : 0,
-          clientX,
-          clientY
-        })
-      );
-    }
-  }
-
-  function mayNavigate(anchor) {
-    const href = anchor.getAttribute("href") || "";
-    if (!href || href === "#" || href.startsWith("#") || /^javascript:/i.test(href)) {
-      return false;
-    }
-    try {
-      const currentHref = anchor.ownerDocument?.location?.href || location.href;
-      const url = new URL(href, currentHref);
-      return url.href.split("#")[0] !== currentHref.split("#")[0];
-    } catch {
-      return true;
-    }
+    element.dispatchEvent(new view.MouseEvent("click", {
+      bubbles: true, cancelable: true, composed: true, view, button: 0, clientX, clientY
+    }));
+    return true;
   }
 
   async function waitForDetail(control, beforeText) {
@@ -1067,14 +1183,16 @@
 
   function findBestDetailContainer(control, beforeText) {
     if (isTeachingClassTrigger(control)) {
-      const teachingClassRow = control.closest(".cv-row[coursenumber]");
-      if (teachingClassRow?.classList.contains("cv-expand") && teachingClassRow.querySelector(".cv-course-card")) {
+      const teachingClassRow = control.closest(".cv-row");
+      if ([...teachingClassRow.querySelectorAll(".cv-course-card")].some(isVisible)) {
         return {
           kind: "inline",
           container: teachingClassRow,
           text: getElementText(teachingClassRow)
         };
       }
+      // Do not read a different open row while this teaching class is loading.
+      return null;
     }
 
     const modal = findBestContainer(queryModalContainers(), beforeText, control, true);
@@ -1209,7 +1327,7 @@
 
   function findInlineDetailContainer(control, beforeText) {
     const candidates = [];
-    const courseRow = control.closest(".cv-row[coursenumber]");
+    const courseRow = control.closest(".cv-row");
     if (courseRow?.classList.contains("cv-expand") && courseRow.querySelector(".cv-course-card")) {
       candidates.push(courseRow);
     }
@@ -1245,18 +1363,19 @@
     let courses = [];
     if (detail?.container) {
       const teachingClassCourses = extractSzuTeachingClassCards(detail.container, openerCourse);
+      // Cards already inherit the row metadata. Keep each card's own raw text
+      // instead of appending every sibling teacher and timeslot to every card.
+      if (teachingClassCourses.length) return teachingClassCourses;
       const structuredCourses = extractFromStructuredRows(detail.container, openerCourse);
       const tableCourses = dedupeCourses([
         ...extractDetailTableRows(detail.container, openerCourse),
         ...extractFromTables(detail.container)
       ]);
-      courses = teachingClassCourses.length
-        ? teachingClassCourses
-        : structuredCourses.length
-          ? structuredCourses
-          : tableCourses.length
-            ? tableCourses
-            : extractFromCards(detail.container);
+      courses = structuredCourses.length
+        ? structuredCourses
+        : tableCourses.length
+          ? tableCourses
+          : extractFromCards(detail.container);
     }
     if (!courses.length && text) {
       courses = extractFromPlainText(text, "课程详情");
@@ -1287,19 +1406,30 @@
       }
 
       const rawText = getElementText(card);
-      const heading = cleanValue(getFirstText(card, ["h5"]) || rawText.split("\n")[0] || "");
-      const teacher = heading.replace(/^\s*[\[【]\d+[\]】]\s*/, "").trim();
+      const heading = cleanValue(getFirstText(card, [".cv-info-title", "h5"]) || rawText.split("\n")[0] || "");
+      const classNumber = heading.match(/^[\[【](\d+)[\]】]/);
+      const teacher = heading.slice(classNumber?.[0].length || 0).trim();
+      const timeNodes = [...card.querySelectorAll(".cv-info > div[title]:not(.cv-caption-text)")];
+      const timeText = timeNodes.map((node) => {
+        const visible = getElementText(node);
+        const full = normalizeText(node.title);
+        return SECTION_RE.test(full) && full.length > visible.length ? full : visible;
+      }).filter(Boolean).join("\n");
       const scheduleLines = uniqueValues(
-        rawText
+        ((WEEKDAY_RE.test(timeText) || SECTION_RE.test(timeText)) ? timeText : rawText)
           .split("\n")
           .map((line) => cleanValue(line.replace(/^\s*[·•]\s*/, "")))
-          .filter((line) => /(周|星期|第\d+节|\d+\s*[-~至]\s*\d+节)/.test(line) && !/(容量|志愿|选中人数|选课说明)/.test(line))
+          .filter((line) => (WEEKDAY_RE.test(line) || WEEK_RANGE_RE.test(line) || SECTION_RE.test(line))
+            && !/(容量|志愿|选中人数|选课说明)/.test(line))
       );
       const time = scheduleLines.join("；");
       const weekMatches = time.match(new RegExp(WEEK_RANGE_RE.source, "g")) || [];
 
       return normalizeCourse({
         courseName: inheritedCourse?.courseName || "",
+        courseNumber: inheritedCourse?.courseNumber || "",
+        courseTotalNumber: getFirstText(card, [".cv-courseTotalNumber"]) || inheritedCourse?.courseTotalNumber || "",
+        classNumber: classNumber?.[1] || "",
         sections: findSections(time) || inheritedCourse?.sections || "",
         credits: inheritedCourse?.credits || "",
         courseCategory: inheritedCourse?.courseCategory || "",
@@ -1436,8 +1566,17 @@
     return isMeaningfulCourse(course, Boolean(course?.courseName)) && !isStructuredCategoryRow(row, course) ? course : null;
   }
 
+  function parseCourseNumber(value) {
+    const match = oneLine(value).match(/([A-Z0-9][A-Z0-9_-]{3,})(?:\s*[\[【](\d+)[\]】])?/i);
+    return { courseNumber: match?.[1] || "", classNumber: match?.[2] || "" };
+  }
+
   function parseStructuredCourseRow(row, inheritedCourse = null) {
     const rawText = getElementText(row);
+    const number = parseCourseNumber(getFirstText(row, [":scope > .cv-num", ".cv-number-col"]));
+    const courseNumber = cleanValue(row.getAttribute("coursenumber")) || number.courseNumber || inheritedCourse?.courseNumber || "";
+    const totalNumber = getFirstText(row, [":scope > .cv-courseTotalNumber", ":scope > .cv-num + div"]);
+    const courseTotalNumber = oneLine(totalNumber).match(/^\d{8}$/)?.[0] || inheritedCourse?.courseTotalNumber || "";
     const courseName = cleanValue(
       getFirstText(row, [
         ".cv-course",
@@ -1464,7 +1603,7 @@
       ]) || inheritedCourse?.teacher || ""
     );
 
-    const time = cleanValue(
+    const time = cleanTime(
       getFirstText(row, [
         ".cv-time-col",
         "[class*='time-col']"
@@ -1489,6 +1628,9 @@
 
     return normalizeCourse({
       courseName,
+      courseNumber,
+      classNumber: number.classNumber || inheritedCourse?.classNumber || "",
+      courseTotalNumber,
       sections,
       credits,
       teacher,
@@ -1509,6 +1651,9 @@
 
     return normalizeCourse({
       courseName: parentCourse?.courseName || "",
+      courseNumber: parentCourse?.courseNumber || "",
+      classNumber: parentCourse?.classNumber || "",
+      courseTotalNumber: parentCourse?.courseTotalNumber || "",
       sections: findSections(place) || parentCourse?.sections || "",
       credits: parentCourse?.credits || "",
       courseCategory: parentCourse?.courseCategory || "",
@@ -1576,6 +1721,7 @@
     if (/cv-head|cv-foot|result-caption|search-no-more/.test(className)) {
       return true;
     }
+    if (course.courseNumber && row.querySelector(":scope > .cv-course")) return false;
     return !course?.courseName || !isLikelyCourseNameCell(course.courseName);
   }
 
@@ -1649,6 +1795,9 @@
 
     const merged = {
       courseName: chooseCourseName(base?.courseName, detail?.courseName),
+      courseNumber: detail?.courseNumber || base?.courseNumber || "",
+      classNumber: detail?.classNumber || base?.classNumber || "",
+      courseTotalNumber: detail?.courseTotalNumber || base?.courseTotalNumber || "",
       sections: detail?.sections || base?.sections || "",
       credits: detail?.credits || base?.credits || "",
       teacher: detail?.teacher || base?.teacher || "",
@@ -1760,11 +1909,7 @@
   function buildResultFromPlainText(text, scope) {
     const courses = dedupeCourses(extractFromPlainText(text, scope));
     return {
-      version: VERSION,
-      scope,
-      url: location.href,
-      title: document.title,
-      scrapedAt: new Date().toISOString(),
+      ...resultMetadata(scope),
       count: courses.length,
       courses
     };
@@ -1998,7 +2143,7 @@
       credits: cleanValue(context.credits || findCredits(text)),
       teacher: cleanValue(context.teacher || findTeacher(text)),
       weeks: cleanValue(context.weeks || findWeeks(text)),
-      time: cleanValue(context.time || findTime(text)),
+      time: cleanTime(context.time || findTime(text)),
       courseCategory: cleanValue(context.courseCategory || findLabeledValue(text, FIELD_ALIASES.courseCategory, 80)),
       courseNature: cleanValue(context.courseNature || findLabeledValue(text, FIELD_ALIASES.courseNature, 80)),
       source: context.source || "网页",
@@ -2071,8 +2216,7 @@
     if (labelMatch) {
       return labelMatch[1].trim();
     }
-    const match = text.match(WEEK_RANGE_RE);
-    return match ? match[0] : "";
+    return uniqueValues(text.match(new RegExp(WEEK_RANGE_RE.source, "g")) || []).join("、");
   }
 
   function findSections(text) {
@@ -2089,7 +2233,7 @@
   }
 
   function findTime(text) {
-    const labeled = findLabeledValue(text, FIELD_ALIASES.time, 120);
+    const labeled = findLabeledValue(text, FIELD_ALIASES.time.filter((label) => label !== "星期"), 120);
     if (labeled) {
       return labeled;
     }
@@ -2315,6 +2459,9 @@
       const normalized = normalizeCourse(course);
       const key = [
         normalized.courseName,
+        normalized.courseNumber,
+        normalized.courseTotalNumber,
+        normalized.classNumber,
         normalized.teacher,
         normalized.weeks,
         normalized.time,
@@ -2337,11 +2484,12 @@
       courseName: cleanValue(course.courseName),
       courseNumber: cleanValue(course.courseNumber),
       courseTotalNumber: cleanValue(course.courseTotalNumber),
+      classNumber: cleanValue(course.classNumber),
       sections: cleanValue(course.sections),
       credits: cleanValue(course.credits),
       teacher: cleanValue(course.teacher),
       weeks: cleanValue(course.weeks),
-      time: cleanValue(course.time),
+      time: cleanTime(course.time),
       courseCategory: cleanValue(course.courseCategory),
       courseNature: cleanValue(course.courseNature),
       source: cleanValue(course.source),
@@ -2350,11 +2498,12 @@
   }
 
   function cleanValue(value) {
-    let text = oneLine(value);
-    for (const label of ALL_LABELS) {
-      text = text.replace(new RegExp(`^${escapeRegExp(label)}\\s*[:：]?\\s*`, "i"), "");
-    }
-    return text.replace(/\s+/g, " ").trim();
+    // A label must be delimited: “星期一” and “课程与教学论” are data.
+    return oneLine(value).replace(LABEL_PREFIX, "").trim();
+  }
+
+  function cleanTime(value) {
+    return cleanValue(normalizeText(value).replace(/\n+/g, "；"));
   }
 
   function normalizeText(value) {
@@ -2562,11 +2711,17 @@
   }
 
   function storageGet(keys) {
-    return new Promise((resolve) => chrome.storage.local.get(keys, resolve));
+    return new Promise((resolve, reject) => chrome.storage.local.get(keys, (data) => {
+      if (chrome.runtime.lastError) reject(new Error("无法读取课程缓存，请重新加载插件后重试"));
+      else resolve(data);
+    }));
   }
 
   function storageSet(items) {
-    return new Promise((resolve) => chrome.storage.local.set(items, resolve));
+    return new Promise((resolve, reject) => chrome.storage.local.set(items, () => {
+      if (chrome.runtime.lastError) reject(new Error("无法保存课程缓存，请减少读取页数或清理旧缓存后重试"));
+      else resolve();
+    }));
   }
 
   function resultKeyForHost(host) {
@@ -2574,17 +2729,16 @@
   }
 
   async function checkAutoScrape() {
-    if (!location.host) {
-      return;
+    try {
+      const data = await storageGet([AUTO_HOSTS_KEY]);
+      if (!data[AUTO_HOSTS_KEY]?.[location.host] || activeExpandJob) return;
+      // Login and loading pages share this host. Don't replace saved classes
+      // or interact with unrelated controls before the course list is visible.
+      if (!scanCourseGroups(document.body).length && !extractPublicElectiveTableCourses(document.body).length) return;
+      startExpandJob("自动展开爬取", { quiet: true });
+    } catch (error) {
+      notifyError(error.message || "无法自动读取课程");
     }
-    const data = await storageGet([AUTO_HOSTS_KEY]);
-    if (!data[AUTO_HOSTS_KEY]?.[location.host]) {
-      return;
-    }
-
-    const result = await expandDetailsAndBuildResult(document.body, "自动展开爬取", { quiet: true });
-    await saveResult(result);
-    notifyPopup(result);
   }
 
   function notifyProgress(text, tone = "") {

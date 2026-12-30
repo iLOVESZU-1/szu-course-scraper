@@ -1,7 +1,7 @@
 const LAST_RESULT_KEY = "courseScraper:lastResult";
 const AUTO_HOSTS_KEY = "courseScraper:autoHosts:v2";
 const FILTER_PREFS_KEY = "courseScraper:categoryFilters";
-const POPUP_SOURCE = "course-scraper-popup:0.7.5";
+const POPUP_SOURCE = `course-scraper-popup:${chrome.runtime.getManifest().version}`;
 
 // Keep in sync with manifest.json and content-script.js.
 const COURSE_ORIGINS = new Set([
@@ -32,11 +32,15 @@ const state = {
   courseGroups: [],
   selectedGroupKeys: new Set(),
   pendingAsyncScrape: false,
-  calendarPreviewOpen: false
+  busy: false,
+  ready: false
 };
 
 const fields = [
   "courseName",
+  "courseNumber",
+  "courseTotalNumber",
+  "classNumber",
   "sections",
   "credits",
   "teacher",
@@ -44,9 +48,11 @@ const fields = [
   "time"
 ];
 
-
 const labels = {
   courseName: "课程名称",
+  courseNumber: "课程号",
+  courseTotalNumber: "课程总号",
+  classNumber: "教学班号",
   sections: "节数",
   credits: "学分",
   teacher: "老师",
@@ -58,54 +64,27 @@ const labels = {
   rawText: "原文"
 };
 
-const els = {
-  hostLabel: document.getElementById("hostLabel"),
-  autoToggle: document.getElementById("autoToggle"),
-  scanCourseGroups: document.getElementById("scanCourseGroups"),
-  scanAllPages: document.getElementById("scanAllPages"),
-  expandAndScrape: document.getElementById("expandAndScrape"),
-  expandAllPages: document.getElementById("expandAllPages"),
-  crawlPageLimit: document.getElementById("crawlPageLimit"),
-  crawlDelaySeconds: document.getElementById("crawlDelaySeconds"),
-  crawlCourseRegex: document.getElementById("crawlCourseRegex"),
-  status: document.getElementById("status"),
-  countLabel: document.getElementById("countLabel"),
-  creditLabel: document.getElementById("creditLabel"),
-  timeLabel: document.getElementById("timeLabel"),
-  clearAllCache: document.getElementById("clearAllCache"),
-  courseRows: document.getElementById("courseRows"),
-  copyCsv: document.getElementById("copyCsv"),
-  copyJson: document.getElementById("copyJson"),
-  downloadCsv: document.getElementById("downloadCsv"),
-  downloadJson: document.getElementById("downloadJson"),
-  downloadAllPlans: document.getElementById("downloadAllPlans"),
-  strategySelect: document.getElementById("strategySelect"),
-  planningMode: document.getElementById("planningMode"),
-  advancedOptions: document.getElementById("advancedOptions"),
-  generatePlans: document.getElementById("generatePlans"),
-  planSelect: document.getElementById("planSelect"),
-  planMeta: document.getElementById("planMeta"),
-  maxDaysSelect: document.getElementById("maxDaysSelect"),
-  earlyPolicySelect: document.getElementById("earlyPolicySelect"),
-  eveningPolicySelect: document.getElementById("eveningPolicySelect"),
-  acceptEveningToggle: document.getElementById("acceptEveningToggle"),
-  showCalendar: document.getElementById("showCalendar"),
-  showCandidates: document.getElementById("showCandidates"),
-  resetCourseEdits: document.getElementById("resetCourseEdits"),
-  filterPublicElective: document.getElementById("filterPublicElective"),
-  filterPublicRequired: document.getElementById("filterPublicRequired"),
-  filterProfessionalElective: document.getElementById("filterProfessionalElective"),
-  filterProfessionalRequired: document.getElementById("filterProfessionalRequired"),
-  filterSports: document.getElementById("filterSports"),
-  filterMooc: document.getElementById("filterMooc"),
-  groupPicker: document.getElementById("groupPicker"),
-  groupList: document.getElementById("groupList"),
-  groupCount: document.getElementById("groupCount"),
-  selectedGroupCount: document.getElementById("selectedGroupCount"),
-  selectAllGroups: document.getElementById("selectAllGroups"),
-  clearAllGroups: document.getElementById("clearAllGroups"),
-  clearGroupCache: document.getElementById("clearGroupCache")
-};
+const els = Object.fromEntries([...document.querySelectorAll("[id]")].map((element) => [element.id, element]));
+const tabs = [...document.querySelectorAll("nav [data-panel]")];
+
+function openPanel(id) {
+  for (const tab of tabs) {
+    const active = tab.dataset.panel === id;
+    tab.setAttribute("aria-pressed", String(active));
+    els[tab.dataset.panel].hidden = !active;
+  }
+  document.querySelector("main").scrollTop = 0;
+}
+
+for (const tab of tabs) tab.addEventListener("click", () => openPanel(tab.dataset.panel));
+for (const button of [els.optionsButton, els.filterButton]) {
+  const panel = els[button.getAttribute("aria-controls")];
+  button.addEventListener("click", () => {
+    panel.hidden = !panel.hidden;
+    button.setAttribute("aria-expanded", String(!panel.hidden));
+  });
+}
+els.groupSearch.addEventListener("input", renderCourseGroups);
 
 const categoryFilters = [
   { key: "public-elective", element: els.filterPublicElective },
@@ -116,54 +95,62 @@ const categoryFilters = [
   { key: "mooc", element: els.filterMooc }
 ];
 
-document.addEventListener("DOMContentLoaded", init);
+document.addEventListener("DOMContentLoaded", () => {
+  init().catch(() => setStatus("读取本地数据失败，请重新打开扩展。", "warn"));
+});
 
-els.expandAndScrape.addEventListener("click", async () => {
-  if (!state.selectedGroupKeys.size) {
+function readSelectedGroups(acrossPages) {
+  if (!state.ready || state.busy) return;
+  const selectedGroupKeys = selectedGroups().map((group) => group.key);
+  if (!selectedGroupKeys.length) {
     setStatus("请先读取并勾选至少一个课程大类", "warn");
     return;
   }
-  await runScrape("EXPAND_SELECTED_COURSES", {
-    selectedGroupKeys: [...state.selectedGroupKeys]
+  return runScrape(acrossPages ? "EXPAND_SELECTED_COURSES_ALL_PAGES" : "EXPAND_SELECTED_COURSES", {
+    selectedGroupKeys,
+    ...(acrossPages ? getCrawlOptions() : {})
   });
-});
+}
 
-els.expandAllPages.addEventListener("click", async () => {
-  if (!state.selectedGroupKeys.size) {
-    setStatus("请先读取并勾选至少一个课程大类", "warn");
-    return;
-  }
-  await runScrape("EXPAND_SELECTED_COURSES_ALL_PAGES", {
-    selectedGroupKeys: [...state.selectedGroupKeys],
-    ...getCrawlOptions()
-  });
-});
-
+els.expandAndScrape.addEventListener("click", () => readSelectedGroups(false));
+els.expandAllPages.addEventListener("click", () => readSelectedGroups(true));
 els.scanCourseGroups.addEventListener("click", scanCourseGroups);
 els.scanAllPages.addEventListener("click", scanAllPages);
 
-els.selectAllGroups.addEventListener("click", () => {
-  state.selectedGroupKeys = new Set(getVisibleCourseGroups().map((group) => group.key));
+function changeVisibleSelection(checked) {
+  for (const group of searchedGroups()) {
+    if (checked) state.selectedGroupKeys.add(group.key);
+    else state.selectedGroupKeys.delete(group.key);
+  }
   renderCourseGroups();
   persistGroupCache();
   refreshAfterGroupSelection();
-});
+}
 
-els.clearAllGroups.addEventListener("click", () => {
-  state.selectedGroupKeys.clear();
-  renderCourseGroups();
-  persistGroupCache();
-  refreshAfterGroupSelection();
-});
+els.selectAllGroups.addEventListener("click", () => changeVisibleSelection(true));
+els.clearAllGroups.addEventListener("click", () => changeVisibleSelection(false));
 
-els.clearGroupCache.addEventListener("click", async () => {
+function confirmClear(title, text, action) {
+  els.confirmTitle.textContent = title;
+  els.confirmText.textContent = text;
+  els.confirmClear.returnValue = "no";
+  els.confirmClear.onclose = () => {
+    if (els.confirmClear.returnValue === "yes") action();
+  };
+  els.confirmClear.showModal();
+}
+
+els.clearGroupCache.addEventListener("click", () => confirmClear("清空课程列表", "将移除大类和勾选，保留已读取的教学班。原排课方案会失效。", async () => {
   state.courseGroups = [];
   state.selectedGroupKeys.clear();
-  await persistGroupCache();
+  els.groupSearch.value = "";
+  await storageRemove([groupCacheKeyForHost(state.currentHost), scannedKey()]);
   renderCourseGroups();
-  els.groupPicker.hidden = true;
-  setStatus("已清空累计课程大类列表", "ok");
-});
+  refreshAfterGroupSelection();
+  setStatus("已清空课程大类，已读取的教学班仍可用于排课。", "ok");
+}));
+
+els.clearAllCache.addEventListener("click", () => confirmClear("清空本站缓存", "将清空本站的课程、勾选、筛选和排课方案。不会改变教务系统中的志愿。", clearAllCourseCache));
 
 els.showCalendar.addEventListener("click", async () => {
   if (state.activePlanIndex < 0) {
@@ -180,20 +167,17 @@ els.showCalendar.addEventListener("click", async () => {
     if (!response?.ok) {
       throw new Error(response?.error || "无法生成网页课程表");
     }
-    state.calendarPreviewOpen = true;
     const courseNames = [...new Set(courses.map((course) => String(course.courseName || "").trim()).filter(Boolean))];
-    setStatus(`已在网页中生成 ${courseNames.length} 门课程的可视化课表：${courseNames.join("、")}`, "ok");
+    setStatus(`已在网页中生成 ${courseNames.length} 门课的课表，可切换教学周`, "ok");
   } catch (error) {
     setStatus(error.message || "无法生成网页课程表", "warn");
   }
 });
 
-els.clearAllCache.addEventListener("click", clearAllCourseCache);
-
 els.autoToggle.addEventListener("change", async () => {
   if (!isSupportedCourseUrl(state.currentUrl)) {
     els.autoToggle.checked = false;
-    setStatus("请在深圳大学本科选课页面开启自动爬取。", "warn");
+    setStatus("请在深圳大学本科选课页面开启自动读取。", "warn");
     return;
   }
   const enabled = els.autoToggle.checked;
@@ -205,12 +189,15 @@ els.autoToggle.addEventListener("change", async () => {
   await storageSet({ [AUTO_HOSTS_KEY]: autoHosts });
 
   try {
-    await sendToActiveTab("AUTO_STATE_CHANGED", { enabled });
-  } catch {
-    // Some browser pages cannot receive content-script messages.
+    const reply = await sendToActiveTab("AUTO_STATE_CHANGED", { enabled });
+    if (!reply?.ok) throw new Error(reply?.error || "无法读取当前页面");
+    if (reply.accepted) setBusy(true);
+  } catch (error) {
+    setStatus(`设置已保存，${error.message}`, "warn");
+    return;
   }
 
-  setStatus(enabled ? "已开启当前网站自动爬取" : "已关闭当前网站自动爬取", "ok");
+  setStatus(enabled ? "已开启当前网站自动读取" : "已关闭当前网站自动读取", "ok");
 });
 
 els.copyCsv.addEventListener("click", async () => {
@@ -256,29 +243,31 @@ els.downloadAllPlans.addEventListener("click", () => {
 
 els.generatePlans.addEventListener("click", generateSchedulePlans);
 
-els.planningMode.addEventListener("change", () => {
-  togglePlanningMode();
-  persistPlanSession();
-});
-
-for (const input of [els.strategySelect, els.maxDaysSelect, els.earlyPolicySelect, els.eveningPolicySelect, els.acceptEveningToggle]) {
-  input.addEventListener("change", persistPlanSession);
+for (const input of [els.planningMode, els.strategySelect, els.maxDaysSelect, els.earlyPolicySelect, els.eveningPolicySelect]) {
+  input.addEventListener("change", () => {
+    togglePlanningMode();
+    if (state.planResult) {
+      invalidatePlans();
+      renderCurrentView();
+      setStatus("排课条件已修改，请重新生成方案。", "");
+    }
+    persistPlanSession();
+  });
 }
 
 els.planSelect.addEventListener("change", () => {
-  const index = Number(els.planSelect.value);
-  if (Number.isInteger(index) && index >= 0) {
-    showPlan(index);
-  }
+  if (els.planSelect.value === "") return;
+  showPlan(Number(els.planSelect.value));
 });
 
 els.showCandidates.addEventListener("click", () => {
   state.activePlanIndex = -1;
+  els.planSelect.value = "";
+  els.planMeta.textContent = "";
+  closeCalendar();
   renderCurrentView();
-  els.showCandidates.disabled = true;
-  els.showCalendar.disabled = true;
   persistPlanSession();
-  setStatus(`已显示 ${getCandidateCourses().length} 条候选教学班`, "ok");
+  setStatus(`已显示 ${getCandidateCourses().length} 个候选教学班`, "ok");
 });
 
 for (const filter of categoryFilters) {
@@ -289,9 +278,7 @@ for (const filter of categoryFilters) {
       state.excludedCategories.delete(filter.key);
     }
     await persistCategoryFilters();
-    removeHiddenGroupSelections();
     renderCourseGroups();
-    persistGroupCache();
     refreshAfterCourseEdit("课程类别筛选已更新");
   });
 }
@@ -303,7 +290,7 @@ els.resetCourseEdits.addEventListener("click", async () => {
     filter.element.checked = false;
   }
   await Promise.all([
-    storageSet({ [FILTER_PREFS_KEY]: [] }),
+    storageSet({ [filterKey()]: [] }),
     storageSet({ [deletedCoursesKeyForHost(state.currentHost)]: [] })
   ]);
   renderCourseGroups();
@@ -314,20 +301,22 @@ for (const input of document.querySelectorAll("input[name='exportMode']")) {
   input.addEventListener("change", () => {
     if (input.checked) {
       state.exportMode = input.value;
+      persistPlanSession();
       setStatus(`已切换为${exportModeLabel()}导出`, "ok");
     }
   });
 }
 
-chrome.runtime.onMessage.addListener((message) => {
-  if (message?.source !== "course-scraper-content") {
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (!state.ready || sender?.tab?.id !== state.activeTabId || message?.source !== "course-scraper-content") {
     return;
   }
 
-  if (message.type === "SCRAPE_RESULT" && message.result) {
+  if (message.type === "SCRAPE_RESULT" && resultBelongsHere(message.result)) {
     state.pendingAsyncScrape = false;
     setBusy(false);
     updateResult(message.result);
+    if (getCandidateCourses().length) openPanel("planner");
   }
 
   if (message.type === "SCRAPE_PROGRESS") {
@@ -343,60 +332,107 @@ chrome.runtime.onMessage.addListener((message) => {
   if (message.type === "SCRAPE_ERROR") {
     state.pendingAsyncScrape = false;
     setBusy(false);
-    setStatus(message.error || "展开爬取失败，请刷新页面后重试。", "warn");
+    setStatus(message.error || "展开读取失败，请刷新页面后重试。", "warn");
   }
 });
 
+function filterKey() {
+  return `${FILTER_PREFS_KEY}:${state.currentHost}`;
+}
+
+function scannedKey() {
+  return `courseScraper:scanned:${state.currentHost}`;
+}
+
+function mergeGroups(groups) {
+  const byKey = new Map(state.courseGroups.map((group) => [group.key, group]));
+  for (const group of groups) byKey.set(group.key, group);
+  const added = byKey.size - state.courseGroups.length;
+  state.courseGroups = [...byKey.values()];
+  return added;
+}
+
 async function init() {
   const [tab] = await queryTabs({ active: true, currentWindow: true });
-  state.activeTabId = tab?.id ?? null;
-  state.currentUrl = tab?.url || "";
+  if (!tab?.id || !isSupportedCourseUrl(tab.url)) {
+    els.hostLabel.textContent = "未连接选课页";
+    els.welcomeTitle.textContent = "请切换到深大本科选课页";
+    els.welcomeText.textContent = "在选课网站打开课程列表后，再点击工具栏中的排课助手。";
+    setStatus("仅支持深大本科选课网站及其 WebVPN 页面。", "warn");
+    setBusy(false);
+    return;
+  }
+  state.activeTabId = tab.id;
+  state.currentUrl = new URL(tab.url).origin;
   state.currentHost = getHost(state.currentUrl);
-  els.hostLabel.textContent = state.currentHost || "当前网页";
-  togglePlanningMode();
-
+  els.hostLabel.textContent = state.currentHost;
   const hostKey = resultKeyForHost(state.currentHost);
   const deletedKey = deletedCoursesKeyForHost(state.currentHost);
   const groupKey = groupCacheKeyForHost(state.currentHost);
   const planKey = planCacheKeyForHost(state.currentHost);
-  const data = await storageGet([AUTO_HOSTS_KEY, FILTER_PREFS_KEY, LAST_RESULT_KEY, hostKey, deletedKey, groupKey, planKey]);
-  els.autoToggle.disabled = !isSupportedCourseUrl(state.currentUrl);
-  els.autoToggle.checked = !els.autoToggle.disabled && data[AUTO_HOSTS_KEY]?.[state.currentHost] === true;
-  state.excludedCategories = new Set(data[FILTER_PREFS_KEY] || []);
+  const data = await storageGet([AUTO_HOSTS_KEY, FILTER_PREFS_KEY, filterKey(), LAST_RESULT_KEY, hostKey, deletedKey, groupKey, planKey, scannedKey()]);
+  // Remove session parameters stored by earlier releases.
+  const cleaned = {};
+  for (const key of [hostKey, LAST_RESULT_KEY]) {
+    const cached = data[key];
+    if (isSupportedCourseUrl(cached?.url) && /[?#]/.test(cached.url)) {
+      const url = new URL(cached.url);
+      cleaned[key] = { ...cached, url: url.origin + url.pathname };
+    }
+  }
+  const result = [hostKey, LAST_RESULT_KEY].map((key) => cleaned[key] || data[key]).find(resultBelongsHere);
+  els.autoToggle.checked = data[AUTO_HOSTS_KEY]?.[state.currentHost] === true;
+  state.excludedCategories = new Set(data[filterKey()] || data[FILTER_PREFS_KEY] || []);
   state.deletedCourseKeys = new Set(data[deletedKey] || []);
+  // v0.7 stored exclusions without course/section identifiers. Only migrate
+  // matches against the original cached rows, never an unrelated future class.
+  if (state.deletedCourseKeys.size && result?.courses?.length) {
+    const oldKeys = new Set();
+    for (const course of result.courses) {
+      const oldKey = courseKey(course, true);
+      if (state.deletedCourseKeys.has(oldKey)) {
+        oldKeys.add(oldKey);
+        state.deletedCourseKeys.add(courseKey(course));
+      }
+    }
+    if (oldKeys.size) {
+      for (const key of oldKeys) state.deletedCourseKeys.delete(key);
+      cleaned[deletedKey] = [...state.deletedCourseKeys];
+    }
+  }
+  if (Object.keys(cleaned).length) await storageSet(cleaned);
   state.courseGroups = Array.isArray(data[groupKey]?.groups) ? data[groupKey].groups : [];
   state.selectedGroupKeys = new Set(data[groupKey]?.selectedGroupKeys || []);
-  for (const filter of categoryFilters) {
-    filter.element.checked = state.excludedCategories.has(filter.key);
+  if (Array.isArray(data[scannedKey()])) {
+    mergeGroups(data[scannedKey()]);
+    await persistGroupCache();
+    await storageRemove([scannedKey()]);
   }
-  removeHiddenGroupSelections();
-  if (state.courseGroups.length) {
-    renderCourseGroups();
-    els.groupPicker.hidden = false;
+  for (const filter of categoryFilters) filter.element.checked = state.excludedCategories.has(filter.key);
+  state.ready = true;
+  updateResult(result || null, false, true);
+  setBusy(false);
+  setStatus(state.courseGroups.length ? "勾选课程后，获取相应的教学班。" : "已连接选课页，可读取当前课程列表。", "ok");
+  if (result?.courses?.length) {
+    setStatus(`已恢复 ${getCandidateCourses().length} 个候选教学班`, "ok");
+    openPanel("planner");
   }
-
-  const hostResult = hostKey ? data[hostKey] : null;
-  const lastResult = data[LAST_RESULT_KEY];
-  const result = resultBelongsHere(hostResult) ? hostResult : resultBelongsHere(lastResult) ? lastResult : null;
-  if (result) {
-    updateResult(result, false, true);
-    restorePlanSession(data[planKey]);
-  }
+  restorePlanSession(data[planKey]);
 }
 
 async function runScrape(type, payload = {}) {
   setBusy(true);
   state.pendingAsyncScrape = false;
   const statusText = {
-    EXPAND_SELECTED_COURSES: "正在展开已勾选大类并爬取教学班...",
-    EXPAND_SELECTED_COURSES_ALL_PAGES: "正在自动翻页展开并爬取已勾选大类...",
+    EXPAND_SELECTED_COURSES: "正在展开已勾选大类并读取教学班...",
+    EXPAND_SELECTED_COURSES_ALL_PAGES: "正在自动翻页展开并读取已勾选大类...",
     PREVIEW_SELECTED_COURSES: "正在展开已勾选大类并生成网页预览..."
   }[type] || "正在处理...";
   setStatus(statusText, "");
   try {
     const response = await sendToActiveTab(type, payload);
     if (!response?.ok) {
-      throw new Error(response?.error || "爬取失败");
+      throw new Error(response?.error || "读取失败");
     }
     if (response.accepted) {
       state.pendingAsyncScrape = true;
@@ -404,6 +440,7 @@ async function runScrape(type, payload = {}) {
       return;
     }
     updateResult(response.result);
+    if (getCandidateCourses().length) openPanel("planner");
   } catch (error) {
     const message = error.message || "无法访问当前网页，请刷新后重试。";
     if (type === "PREVIEW_SELECTED_COURSES" && isClosedMessagePortError(message)) {
@@ -422,69 +459,42 @@ async function runScrape(type, payload = {}) {
   }
 }
 
-async function scanCourseGroups() {
-  setBusy(true);
-  setStatus("正在读取当前页面的课程大类...", "");
-  try {
-    const response = await sendToActiveTab("SCAN_COURSE_GROUPS");
-    if (!response?.ok) {
-      throw new Error(response?.error || "读取课程大类失败");
-    }
-    if (response.result?.courses?.length) {
-      updateResult(response.result, false);
-      els.groupPicker.hidden = true;
-      setStatus(`已识别校公选课，当前页读取 ${response.result.courses.length} 门课程`, "ok");
-      return;
-    }
-    const beforeCount = state.courseGroups.length;
-    const byKey = new Map(state.courseGroups.map((group) => [group.key, group]));
-    for (const group of response.groups || []) {
-      byKey.set(group.key, group);
-    }
-    state.courseGroups = [...byKey.values()];
-    await persistGroupCache();
-    renderCourseGroups();
-    els.groupPicker.hidden = false;
-    const visibleCount = getVisibleCourseGroups().length;
-    const addedCount = state.courseGroups.length - beforeCount;
-    setStatus(visibleCount > 0 ? `本页新增 ${addedCount} 个，当前累计 ${visibleCount} 个课程大类` : "当前页面没有识别到可展开的课程大类", visibleCount > 0 ? "ok" : "warn");
-  } catch (error) {
-    setStatus(error.message || "读取课程大类失败", "warn");
-  } finally {
-    setBusy(false);
-  }
+function scanCourseGroups() {
+  return scanPages(false);
 }
 
-async function scanAllPages() {
+function scanAllPages() {
+  return scanPages(true);
+}
+
+async function scanPages(acrossPages) {
+  if (!state.ready || state.busy) return;
   setBusy(true);
-  setStatus("正在读取当前页并自动翻页追加课程大类...", "");
+  setStatus(acrossPages ? "正在逐页读取课程…" : "正在读取本页课程…", "");
   try {
-    const response = await sendToActiveTab("SCAN_COURSE_GROUPS_ALL_PAGES", getCrawlOptions());
-    if (!response?.ok) {
-      throw new Error(response?.error || "自动翻页读取失败");
-    }
+    const response = acrossPages
+      ? await sendToActiveTab("SCAN_COURSE_GROUPS_ALL_PAGES", getCrawlOptions())
+      : await sendToActiveTab("SCAN_COURSE_GROUPS");
+    if (!response?.ok) throw new Error(response?.error || "课程读取失败");
+    const back = response.returnedToFirstPage === false ? "，未能返回首页" : "";
     if (response.result?.courses?.length) {
       updateResult(response.result, false);
-      els.groupPicker.hidden = true;
-      const backText = response.returnedToFirstPage === false ? "，未能返回第一页" : "，已返回第一页";
-      setStatus(`校公选课已读取 ${response.pages || 1} 页${backText}，共 ${response.result.courses.length} 门课程`, "ok");
+      openPanel("planner");
+      setStatus(`已读取 ${response.result.courses.length} 个校公选课教学班${back}`, "ok");
       return;
     }
-    const beforeCount = state.courseGroups.length;
-    const byKey = new Map(state.courseGroups.map((group) => [group.key, group]));
-    for (const group of response.groups || []) {
-      byKey.set(group.key, group);
+    if (!response.groups?.length) {
+      setStatus("未找到课程，请检查页面是否已加载完成，以及翻页筛选条件。", "warn");
+      return;
     }
-    state.courseGroups = [...byKey.values()];
+    const added = mergeGroups(response.groups);
     await persistGroupCache();
+    if (acrossPages) await storageRemove([scannedKey()]);
+    els.groupSearch.value = "";
     renderCourseGroups();
-    els.groupPicker.hidden = false;
-    const visibleCount = getVisibleCourseGroups().length;
-    const addedCount = state.courseGroups.length - beforeCount;
-    const backText = response.returnedToFirstPage === false ? "，未能返回第一页" : "，已返回第一页";
-    setStatus(`已读取 ${response.pages || 1} 页${backText}，本次新增 ${addedCount} 个大类，累计 ${visibleCount} 个课程大类`, visibleCount ? "ok" : "warn");
+    setStatus(`已读取 ${response.pages || 1} 页，新增 ${added} 门，累计 ${state.courseGroups.length} 门${back}`, "ok");
   } catch (error) {
-    setStatus(error.message || "自动翻页读取失败", "warn");
+    setStatus(error.message || "读取失败，请检查选课页。", "warn");
   } finally {
     setBusy(false);
   }
@@ -504,54 +514,50 @@ function getCrawlOptions() {
 }
 
 async function clearAllCourseCache() {
-  const hostKey = resultKeyForHost(state.currentHost);
-  const deletedKey = deletedCoursesKeyForHost(state.currentHost);
-  const groupKey = groupCacheKeyForHost(state.currentHost);
-  const planKey = planCacheKeyForHost(state.currentHost);
-  const removeKeys = [hostKey, deletedKey, groupKey, planKey, FILTER_PREFS_KEY];
-  if (resultBelongsHere(state.result)) {
-    removeKeys.push(LAST_RESULT_KEY);
-  }
-  await storageRemove(removeKeys.filter(Boolean));
-
-  state.result = null;
-  state.planResult = null;
-  state.activePlanIndex = -1;
+  const host = state.currentHost;
+  const removeKeys = [resultKeyForHost(host), deletedCoursesKeyForHost(host), groupCacheKeyForHost(host),
+    planCacheKeyForHost(host), scannedKey()];
+  const data = await storageGet([LAST_RESULT_KEY]);
+  if (resultBelongsHere(data[LAST_RESULT_KEY])) removeKeys.push(LAST_RESULT_KEY);
+  await storageRemove(removeKeys);
+  await storageSet({ [filterKey()]: [] });
   state.courseGroups = [];
   state.selectedGroupKeys.clear();
   state.excludedCategories.clear();
   state.deletedCourseKeys.clear();
-  for (const filter of categoryFilters) {
-    filter.element.checked = false;
-  }
-  renderCourseGroups();
-  els.groupPicker.hidden = true;
-  resetPlanControls();
-  renderCurrentView();
-  els.timeLabel.textContent = "尚无结果";
-  els.planMeta.textContent = "等待课程数据";
-  els.resetCourseEdits.disabled = true;
-  els.generatePlans.disabled = true;
-  els.showCalendar.disabled = true;
-  setExportEnabled(false);
-  setStatus("已清空当前网站课程缓存，可以重新读取课程大类", "ok");
+  for (const filter of categoryFilters) filter.element.checked = false;
+  els.groupSearch.value = "";
+  updateResult(null, false);
+  openPanel("library");
+  setStatus("已清空本站课程和排课缓存。", "ok");
+}
+
+function searchedGroups() {
+  const query = els.groupSearch.value.trim().toLowerCase();
+  return getVisibleCourseGroups().filter((group) =>
+    [group.courseName, group.courseNumber, group.courseCategory, group.courseNature, group.courseTotalNumber]
+      .join(" ").toLowerCase().includes(query)
+  );
 }
 
 function renderCourseGroups() {
-  if (!state.courseGroups.length) {
-    els.groupList.textContent = "";
-    els.groupCount.textContent = "0";
-    syncSelectedGroupUi();
-    return;
-  }
-
-  const groups = getVisibleCourseGroups();
+  els.groupPicker.hidden = !state.courseGroups.length;
+  els.welcome.hidden = !els.groupPicker.hidden;
+  const groups = searchedGroups();
+  const processedKeys = new Set(state.result?.processedGroupKeys || []);
   els.groupList.textContent = "";
+  if (!groups.length) {
+    const hint = document.createElement("div");
+    hint.className = "empty";
+    hint.textContent = els.groupSearch.value ? "没有匹配的课程" : "课程已被排除，可在智能排课中恢复。";
+    els.groupList.append(hint);
+  }
   for (const group of groups) {
     const label = document.createElement("label");
     label.className = "group-option";
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
+    checkbox.disabled = state.busy;
     checkbox.checked = state.selectedGroupKeys.has(group.key);
     checkbox.addEventListener("change", () => {
       if (checkbox.checked) {
@@ -569,15 +575,15 @@ function renderCourseGroups() {
     name.textContent = group.courseName || "未命名课程";
     const detail = document.createElement("span");
     detail.className = "group-detail";
-    detail.textContent = [group.courseCategory, group.courseNature, group.credits ? `${group.credits}学分` : ""]
+    detail.textContent = [group.courseNumber, group.courseCategory, group.courseNature, group.credits ? `${group.credits}学分` : ""]
       .filter(Boolean)
       .join(" · ");
     name.append(detail);
 
     const count = document.createElement("span");
     count.className = "group-class-count";
-    const processed = new Set(state.result?.processedGroupKeys || []).has(group.key);
-    count.textContent = processed ? "已爬" : group.classCount ? `${group.classCount}班` : "";
+    const processed = processedKeys.has(group.key);
+    count.textContent = processed ? "已读取" : group.classCount ? `${group.classCount}班` : "";
     if (processed) {
       label.classList.add("processed");
     }
@@ -588,15 +594,21 @@ function renderCourseGroups() {
   syncSelectedGroupUi();
 }
 
+function allowedCategory(course) {
+  for (const category of state.excludedCategories) {
+    if (CourseScheduler.matchesCategory(course, category)) return false;
+  }
+  return true;
+}
+
+// Searching only narrows the list. Excluding a category also suspends its
+// selections for fetching and planning until the user restores the category.
+function selectedGroups() {
+  return state.courseGroups.filter((group) => state.selectedGroupKeys.has(group.key) && allowedCategory(group));
+}
+
 function getVisibleCourseGroups() {
-  return state.courseGroups.filter((group) => {
-    for (const category of state.excludedCategories) {
-      if (CourseScheduler.matchesCategory(group, category)) {
-        return false;
-      }
-    }
-    return true;
-  }).sort((a, b) => {
+  return state.courseGroups.filter(allowedCategory).sort((a, b) => {
     const categoryA = `${a.courseCategory || ""}${a.courseNature || ""}`;
     const categoryB = `${b.courseCategory || ""}${b.courseNature || ""}`;
     const creditsA = Number.parseFloat(String(a.credits || "").replace(/[^\d.]/g, "")) || 0;
@@ -605,16 +617,12 @@ function getVisibleCourseGroups() {
   });
 }
 
-function removeHiddenGroupSelections() {
-  const visibleKeys = new Set(getVisibleCourseGroups().map((group) => group.key));
-  state.selectedGroupKeys = new Set([...state.selectedGroupKeys].filter((key) => visibleKeys.has(key)));
-}
-
 function syncSelectedGroupUi() {
-  const count = state.selectedGroupKeys.size;
-  els.selectedGroupCount.textContent = `已勾选 ${count} 个大类`;
-  els.expandAndScrape.disabled = count === 0;
-  els.expandAllPages.disabled = count === 0;
+  const count = selectedGroups().length;
+  els.selectedGroupCount.textContent = `已选 ${count} 门`;
+  els.expandAndScrape.disabled = els.expandAllPages.disabled = !count || state.busy || !state.ready;
+  els.selectAllGroups.textContent = els.groupSearch.value ? "全选匹配项" : "全选";
+  els.clearAllGroups.textContent = els.groupSearch.value ? "取消匹配项" : "取消全选";
 }
 
 function updateResult(result, showStatus = true, preservePlanCache = false) {
@@ -622,63 +630,40 @@ function updateResult(result, showStatus = true, preservePlanCache = false) {
   invalidatePlans(preservePlanCache);
   renderCurrentView();
   renderCourseGroups();
-  const count = getCandidateCourses().length;
-  const schedulableCount = getSchedulableCourses().length;
-  els.timeLabel.textContent = result?.scrapedAt ? formatTime(result.scrapedAt) : "尚无结果";
-  setExportEnabled(count > 0);
-  els.generatePlans.disabled = schedulableCount === 0;
-  els.resetCourseEdits.disabled = !hasCourseEdits();
-  els.planMeta.textContent = count > 0
-    ? schedulableCount > 0 ? `已识别 ${count} 条候选教学班` : "已有课程大类，请先爬取勾选大类的教学班"
-    : "等待课程数据";
-  els.showCalendar.disabled = true;
-
+  els.timeLabel.textContent = result?.scrapedAt ? `更新于 ${formatTime(result.scrapedAt)} · 不提交选课` : "仅供排课参考，不提交选课";
   if (showStatus) {
-    const expanded = Number(result?.expandedCount || 0);
-    const prefix = expanded > 0 ? `已展开 ${expanded} 个详情，` : "";
-    setStatus(count > 0 ? `${prefix}已生成 ${count} 门课程的表格` : "没有识别到课程数据，可尝试框选课表区域。", count > 0 ? "ok" : "warn");
+    const n = getCandidateCourses().length;
+    setStatus(n ? `已读取 ${n} 个候选教学班，可生成排课方案。` : "没有可用的教学班，请检查勾选和排除条件。", n ? "ok" : "warn");
   }
 }
 
 function generateSchedulePlans() {
+  if (!state.ready || state.busy) return;
   const courses = getCandidateCourses();
-  if (!courses.length) {
-    setStatus("请先爬取课程数据", "warn");
-    return;
-  }
-  if (!getSchedulableCourses().length) {
-    setStatus("当前只有课程大类，没有老师和上课时间；请先点击“2. 爬取勾选大类”", "warn");
-    return;
-  }
-
-  els.generatePlans.disabled = true;
-  setStatus("正在组合教学班并排除时间冲突...", "");
+  if (!courses.length) return;
+  setBusy(true);
+  setStatus("正在排除时间冲突并比较教学班…", "");
   const constraints = els.planningMode.value === "advanced" ? getScheduleConstraints() : {};
   setTimeout(() => {
     try {
       const strategy = els.strategySelect.value;
       const outcome = CourseScheduler.generatePlans(courses, strategy, 8, constraints);
-      state.planResult = {
-        ...outcome,
-        strategy,
-        generatedAt: new Date().toISOString()
-      };
-      populatePlanSelect(outcome.plans);
       if (!outcome.plans.length) {
+        invalidatePlans();
+        renderCurrentView();
         persistPlanSession();
-        const blocked = outcome.blockedAt ? `“${outcome.blockedAt}”与已有课程全部冲突` : "课程时间为空或格式无法识别";
-        els.planMeta.textContent = blocked;
-        setStatus(`无法生成方案：${blocked}`, "warn");
+        setStatus("没有符合条件的方案。请放宽天数、早课或晚课限制，或检查课程时间。", "warn");
         return;
       }
+      state.planResult = { ...outcome, strategy, generatedAt: new Date().toISOString() };
+      populatePlanSelect(outcome.plans);
       showPlan(0);
-      persistPlanSession();
-      const skippedText = outcome.skipped.length ? `，跳过 ${outcome.skipped.length} 门无时间课程` : "";
-      setStatus(`已生成 ${outcome.plans.length} 份无冲突方案${skippedText}`, "ok");
+      const skipped = outcome.skipped.length ? `，${outcome.skipped.length} 门缺少有效时间` : "";
+      setStatus(`已生成 ${outcome.plans.length} 份无冲突方案${skipped}`, "ok");
     } catch (error) {
-      setStatus(error.message || "排课方案生成失败", "warn");
+      setStatus(error.message || "排课失败", "warn");
     } finally {
-      els.generatePlans.disabled = false;
+      setBusy(false);
     }
   }, 20);
 }
@@ -687,8 +672,7 @@ function getScheduleConstraints() {
   return {
     maxDays: Number(els.maxDaysSelect.value || 0),
     earlyPolicy: els.earlyPolicySelect.value,
-    eveningPolicy: els.eveningPolicySelect.value,
-    acceptEvening: els.acceptEveningToggle.checked
+    eveningPolicy: els.eveningPolicySelect.value
   };
 }
 
@@ -698,20 +682,13 @@ function togglePlanningMode() {
 }
 
 function populatePlanSelect(plans) {
-  els.planSelect.textContent = "";
-  if (!plans.length) {
-    const option = document.createElement("option");
-    option.textContent = "没有可用方案";
-    option.value = "";
-    els.planSelect.append(option);
-    els.planSelect.disabled = true;
-    els.downloadAllPlans.disabled = true;
-    return;
-  }
+  els.planBox.hidden = false;
+  els.planSelect.replaceChildren(new Option("选择方案，返回课表", "", false, false));
+  els.planSelect.firstChild.disabled = true;
   plans.forEach((plan, index) => {
-    const option = document.createElement("option");
-    option.value = String(index);
-    option.textContent = plan.label;
+    const m = plan.metrics;
+    const option = new Option(`方案 ${index + 1}  ·  ${plan.courses.length} 门  ·  ${m.classDays} 天上课  ·  ${m.score.total} 分`, String(index));
+    option.title = plan.label;
     els.planSelect.append(option);
   });
   els.planSelect.disabled = false;
@@ -720,55 +697,51 @@ function populatePlanSelect(plans) {
 
 function showPlan(index) {
   const plan = state.planResult?.plans?.[index];
-  if (!plan) {
-    return;
-  }
+  if (!plan) return;
   state.activePlanIndex = index;
   els.planSelect.value = String(index);
-  els.showCandidates.disabled = false;
-  els.showCalendar.disabled = false;
   renderCurrentView();
   persistPlanSession();
   refreshCalendarPreview();
-  const freeDays = plan.metrics.freeWeekdays;
-  const strategy = state.planResult?.strategy || "compact";
-  const earlyText = strategy === "no-early"
-    ? plan.metrics.earlySessions ? `，含 ${plan.metrics.earlySessions} 个1-2节时段` : "，无1-2节课程"
-    : "";
-  const skippedText = plan.skippedCourses?.length ? `，跳过 ${plan.skippedCourses.length} 门冲突课程` : "";
-  const customText = constraintSummary(state.planResult?.constraints);
-  const freeDayNames = plan.metrics.freeWeekdayNames?.length ? plan.metrics.freeWeekdayNames.join("、") : "无工作日";
-  const scoreText = plan.metrics.score ? `，综合 ${plan.metrics.score.total} 分（天数 ${plan.metrics.score.classDays} · 课程 ${plan.metrics.score.courseCount} · 学分 ${plan.metrics.score.credits} · 早八舒适度 ${plan.metrics.score.earlyComfort} · 晚课 ${plan.metrics.score.evening} · 密度 ${plan.metrics.score.density}）` : "";
-  els.planMeta.textContent = `${plan.courses.length}/${plan.metrics.totalGroups || plan.courses.length} 门课，${formatCredits(totalCredits(plan.courses))} 学分，${freeDays} 个工作日无课（${freeDayNames}）${earlyText}${skippedText}${customText}${scoreText}`;
-}
-
-function constraintSummary(constraints = {}) {
-  const parts = [];
-  if (Number(constraints.maxDays || 0) > 0) parts.push(`最多${constraints.maxDays}天`);
-  if (constraints.earlyPolicy === "forbid") parts.push("禁早八");
-  if (constraints.earlyPolicy === "require") parts.push("有早八");
-  if (constraints.eveningPolicy === "forbid") parts.push("禁晚课");
-  if (constraints.eveningPolicy === "require") parts.push("有晚课");
-  if (constraints.acceptEvening === false) parts.push("不接受11-14节");
-  return parts.length ? ` · ${parts.join("、")}` : "";
+  const m = plan.metrics;
+  const free = m.freeWeekdayNames?.length ? m.freeWeekdayNames.join("、") + "无课" : "工作日均有课";
+  const missed = plan.skippedCourses?.length ? ` · 未排入 ${plan.skippedCourses.length} 门` : "";
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = `${free} · 早课 ${m.earlySessions} 次 · 晚课 ${m.eveningSessions} 次${missed}`;
+  const score = m.score;
+  details.append(summary, `天数 ${score.classDays} · 课程 ${score.courseCount} · 学分 ${score.credits} · 早课 ${score.earlyComfort} · 晚课 ${score.evening} · 密度 ${score.density}`);
+  if (missed) {
+    const skipped = document.createElement("div");
+    skipped.textContent = `未排入的课程有 ${plan.skippedCourses.join("、")}`;
+    details.append(skipped);
+  }
+  els.planMeta.replaceChildren(details);
 }
 
 function resetPlanControls() {
-  els.planSelect.textContent = "";
-  const option = document.createElement("option");
-  option.value = "";
-  option.textContent = "尚未生成方案";
-  els.planSelect.append(option);
+  els.planBox.hidden = true;
+  els.planMeta.textContent = "";
+  els.planSelect.replaceChildren(new Option("尚未生成方案", ""));
   els.planSelect.disabled = true;
   els.downloadAllPlans.disabled = true;
   els.showCandidates.disabled = true;
+  els.showCalendar.disabled = true;
 }
 
 function renderCurrentView() {
   const courses = getVisibleCourses();
+  const planned = state.activePlanIndex >= 0;
   renderRows(courses);
+  els.viewTitle.textContent = planned ? `方案 ${state.activePlanIndex + 1}` : "候选教学班";
   els.countLabel.textContent = String(courses.length);
+  els.countUnit.textContent = planned ? "门课" : "个班";
   els.creditLabel.textContent = formatCredits(totalCredits(courses));
+  els.exportScope.textContent = courses.length
+    ? `${els.viewTitle.textContent} · ${courses.length} 条记录 · ${els.creditLabel.textContent} 学分`
+    : "暂无课程，请先获取教学班。";
+  els.filterButton.textContent = state.excludedCategories.size ? `已排除 ${state.excludedCategories.size} 类 ▾` : "排除类别 ▾";
+  setBusy(state.busy);
 }
 
 function totalCredits(courses) {
@@ -788,61 +761,31 @@ function formatCredits(value) {
   return Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/, "");
 }
 
+function sessionsFor(course) {
+  return CourseScheduler.parseSchedule(course.time, course.weeks, course.sections);
+}
+
 function buildCalendarCourses(courses) {
-  return courses.flatMap((course) => {
-    const sessions = CourseScheduler.parseSchedule(course.time || "");
-    return sessions.map((session) => ({
-      courseName: course.courseName || "未命名课程",
-      teacher: course.teacher || "",
-      credits: course.credits || "",
-      time: course.time || "",
-      day: session.day,
-      start: session.start,
-      end: session.end,
-      weeks: weekMaskLabel(session.weekMask)
-    }));
-  });
+  return courses.flatMap((course) => sessionsFor(course).map((session) => ({
+    ...session,
+    courseName: course.courseName || "未命名课程",
+    teacher: teacherLabel(course),
+    credits: course.credits || "",
+    time: course.time || "",
+    weeks: CourseScheduler.weekMaskLabel(session.weekMask)
+  })));
 }
 
+// The preview may outlive the popup. Only update an existing panel, never reopen a closed one.
 function refreshCalendarPreview() {
-  if (!state.calendarPreviewOpen || state.activePlanIndex < 0) {
-    return;
+  if (state.activePlanIndex >= 0) {
+    postMessageToActiveTab({ source: POPUP_SOURCE, type: "UPDATE_CALENDAR",
+      payload: { courses: buildCalendarCourses(getVisibleCourses()) } }).catch(() => {});
   }
-  sendToActiveTab("UPDATE_CALENDAR", { courses: buildCalendarCourses(getVisibleCourses()) })
-    .then((response) => {
-      if (!response?.updated) {
-        state.calendarPreviewOpen = false;
-      }
-    })
-    .catch(() => {
-      state.calendarPreviewOpen = false;
-    });
 }
 
-function weekMaskLabel(mask) {
-  const weeks = [];
-  for (let week = 1; week <= 30; week += 1) {
-    if ((mask & (1 << (week - 1))) !== 0) {
-      weeks.push(week);
-    }
-  }
-  if (!weeks.length) {
-    return "";
-  }
-  const ranges = [];
-  let start = weeks[0];
-  let previous = weeks[0];
-  for (let index = 1; index <= weeks.length; index += 1) {
-    const current = weeks[index];
-    if (current === previous + 1) {
-      previous = current;
-      continue;
-    }
-    ranges.push(start === previous ? `${start}周` : `${start}-${previous}周`);
-    start = current;
-    previous = current;
-  }
-  return ranges.join("、");
+function closeCalendar() {
+  if (state.ready) postMessageToActiveTab({ source: POPUP_SOURCE, type: "CLOSE_CALENDAR" }).catch(() => {});
 }
 
 function getVisibleCourses() {
@@ -852,89 +795,75 @@ function getVisibleCourses() {
   return getCandidateCourses();
 }
 
-function getCandidateCourses() {
-  return (state.result?.courses || []).filter((course) => {
-    if (!belongsToSelectedGroup(course)) {
-      return false;
-    }
-    if (state.deletedCourseKeys.has(courseKey(course))) {
-      return false;
-    }
-    for (const category of state.excludedCategories) {
-      if (CourseScheduler.matchesCategory(course, category)) {
-        return false;
-      }
-    }
-    return true;
-  });
+function normalized(value) {
+  return String(value || "").replace(/\s+/g, "").toLowerCase();
 }
 
-function belongsToSelectedGroup(course) {
-  if (!state.courseGroups.length) {
-    return true;
-  }
-  const selectedGroups = state.courseGroups.filter((group) => state.selectedGroupKeys.has(group.key));
-  if (!selectedGroups.length) {
-    return false;
-  }
-  const courseName = String(course.courseName || "").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
-  const courseNumber = String(course.courseNumber || "").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
-  const courseCategory = String(course.courseCategory || "").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
-  return selectedGroups.some((group) => {
-    const groupName = String(group.courseName || "").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
-    const groupNumber = String(group.courseNumber || "").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
-    const groupCategory = String(group.courseCategory || "").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
-    return (courseName && groupName && courseName === groupName)
-      || (courseNumber && groupNumber && courseNumber === groupNumber)
-      || (courseCategory.includes("校公选") && (groupName.includes("校公选") || groupCategory.includes("校公选")));
+function getCandidateCourses() {
+  const result = state.result;
+  const fromPublic = result?.directPublic || result?.scope?.startsWith("校公选课");
+  const filterGroups = state.courseGroups.length > 0 && !fromPublic;
+  const selected = selectedGroups();
+  const numbers = new Set(selected.map((group) => normalized(group.courseNumber)).filter(Boolean));
+  const names = new Set(selected.map((group) => normalized(group.courseName)).filter(Boolean));
+  const namesWithoutNumber = new Set(selected.filter((group) => !group.courseNumber).map((group) => normalized(group.courseName)));
+  return (result?.courses || []).filter((course) => {
+    if (filterGroups) {
+      const name = normalized(course.courseName);
+      const number = normalized(course.courseNumber);
+      if (number ? !numbers.has(number) && !namesWithoutNumber.has(name) : !names.has(name)) return false;
+    }
+    if (state.deletedCourseKeys.has(courseKey(course))) return false;
+    return allowedCategory(course);
   });
 }
 
 function refreshAfterGroupSelection() {
+  if (state.result?.directPublic) return;
   invalidatePlans();
   renderCurrentView();
-  const count = getCandidateCourses().length;
-  setExportEnabled(count > 0);
-  els.generatePlans.disabled = getSchedulableCourses().length === 0;
-  els.showCalendar.disabled = true;
-  els.planMeta.textContent = count > 0 ? `当前勾选大类保留 ${count} 门课程` : "当前勾选大类没有已爬取课程，请点击爬取勾选大类";
 }
 
-function getSchedulableCourses() {
-  return getCandidateCourses().filter((course) => CourseScheduler.parseSchedule(course.time || "").length > 0);
+function teacherLabel(course) {
+  const teacher = course.teacher || "";
+  return course.classNumber && !teacher.startsWith("[") ? `[${course.classNumber}] ${teacher}` : teacher;
 }
 
 function renderRows(courses) {
   els.courseRows.textContent = "";
   if (!courses.length) {
-    const row = document.createElement("tr");
-    const cell = document.createElement("td");
-    cell.colSpan = 7;
+    const cell = els.courseRows.insertRow().insertCell();
+    cell.colSpan = 4;
     cell.className = "empty";
-    cell.textContent = "暂无课程数据";
-    row.append(cell);
-    els.courseRows.append(row);
+    cell.textContent = hasCourseEdits() ? "没有匹配的教学班，可尝试恢复全部。" : "请先在课程库勾选课程并获取教学班。";
     return;
   }
-
   for (const course of courses) {
-    const row = document.createElement("tr");
-    for (const key of fields) {
-      const cell = document.createElement("td");
-      cell.textContent = course[key] || "";
-      row.append(cell);
-    }
-    const actionCell = document.createElement("td");
-    const deleteButton = document.createElement("button");
-    deleteButton.type = "button";
-    deleteButton.className = "delete-course";
-    deleteButton.textContent = "×";
-    deleteButton.title = `删除 ${course.courseName || "课程"}`;
-    deleteButton.setAttribute("aria-label", deleteButton.title);
-    deleteButton.addEventListener("click", () => deleteCourse(course));
-    actionCell.append(deleteButton);
-    row.append(actionCell);
-    els.courseRows.append(row);
+    const row = els.courseRows.insertRow();
+    const name = row.insertCell();
+    name.textContent = course.courseName || "未命名课程";
+    const teacher = document.createElement("span");
+    teacher.className = "group-detail";
+    teacher.textContent = teacherLabel(course) || "教师待定";
+    name.append(teacher);
+    name.title = [course.courseNumber, course.courseCategory, course.courseNature].filter(Boolean).join(" · ");
+    const time = row.insertCell();
+    const sessions = sessionsFor(course);
+    time.textContent = sessions.length
+      ? sessions.map((session) => {
+          const range = session.start === session.end ? session.start : `${session.start}–${session.end}`;
+          return `周${" 一二三四五六日"[session.day]} ${range}节  ${CourseScheduler.weekMaskLabel(session.weekMask)}`;
+        }).join("\n")
+      : course.time || "时间待定";
+    time.title = course.time || "";
+    row.insertCell().textContent = course.credits || "—";
+    const button = document.createElement("button");
+    button.className = "delete-course danger";
+    button.textContent = "×";
+    button.title = `从候选中排除 ${course.courseName} ${teacher.textContent}`;
+    button.setAttribute("aria-label", button.title);
+    button.addEventListener("click", () => deleteCourse(course));
+    row.insertCell().append(button);
   }
 }
 
@@ -971,7 +900,8 @@ function exportModeLabel() {
 }
 
 function csvEscape(value) {
-  const text = String(value ?? "");
+  const raw = String(value ?? "");
+  const text = /^\s*[=+@-]/.test(raw) ? "'" + raw : raw;
   if (/[",\n\r]/.test(text)) {
     return `"${text.replace(/"/g, '""')}"`;
   }
@@ -1005,62 +935,51 @@ function fileStem(suffix = "") {
 }
 
 function setBusy(isBusy) {
-  els.crawlPageLimit.disabled = isBusy;
-  els.crawlDelaySeconds.disabled = isBusy;
-  els.crawlCourseRegex.disabled = isBusy;
-  els.scanCourseGroups.disabled = isBusy;
-  els.scanAllPages.disabled = isBusy;
-  els.expandAndScrape.disabled = isBusy;
-  els.expandAllPages.disabled = isBusy || state.selectedGroupKeys.size === 0;
-  els.generatePlans.disabled = isBusy || !getSchedulableCourses().length;
-  els.showCalendar.disabled = isBusy || state.activePlanIndex < 0 || !getVisibleCourses().length;
-  if (!isBusy) {
-    setExportEnabled(Boolean(getCandidateCourses().length));
-    syncSelectedGroupUi();
+  state.busy = isBusy;
+  const blocked = isBusy || !state.ready;
+  const candidates = getCandidateCourses();
+  const planned = state.activePlanIndex >= 0;
+  for (const element of [els.crawlPageLimit, els.crawlDelaySeconds, els.crawlCourseRegex, els.autoToggle,
+    els.scanCourseGroups, els.scanAllPages, els.clearAllCache, els.clearGroupCache, els.selectAllGroups,
+    els.clearAllGroups, els.strategySelect, els.planningMode, els.maxDaysSelect, els.earlyPolicySelect,
+    els.eveningPolicySelect, ...categoryFilters.map((filter) => filter.element),
+    ...document.querySelectorAll("#groupList input, .delete-course")]) {
+    element.disabled = blocked;
   }
+  els.generatePlans.disabled = blocked || !candidates.some((course) => sessionsFor(course).length);
+  els.resetCourseEdits.disabled = blocked || !hasCourseEdits();
+  els.showCalendar.disabled = els.showCandidates.disabled = blocked || !planned;
+  els.planSelect.disabled = els.downloadAllPlans.disabled = blocked || !state.planResult?.plans?.length;
+  setExportEnabled(!blocked && candidates.length > 0);
+  syncSelectedGroupUi();
 }
 
 function deleteCourse(course) {
-  const targetName = String(course.courseName || "").trim().toLocaleLowerCase("zh-CN");
-  const targetSchedule = CourseScheduler.courseScheduleSignature(course);
-  const matchingCourses = (state.result?.courses || []).filter((candidate) => {
-    const candidateName = String(candidate.courseName || "").trim().toLocaleLowerCase("zh-CN");
-    return candidateName === targetName && CourseScheduler.courseScheduleSignature(candidate) === targetSchedule;
-  });
-  for (const candidate of matchingCourses.length ? matchingCourses : [course]) {
-    state.deletedCourseKeys.add(courseKey(candidate));
-  }
+  // A plan can combine duplicate, unnumbered rows. Numbered sections remain independent.
+  const signature = CourseScheduler.courseScheduleSignature(course);
+  const same = (candidate) => ["courseName", "courseNumber", "courseTotalNumber", "classNumber"].every(
+    (field) => normalized(candidate[field]) === normalized(course[field])
+  ) && CourseScheduler.courseScheduleSignature(candidate) === signature;
+  const matching = state.activePlanIndex >= 0 ? getCandidateCourses().filter(same) : [course];
+  for (const candidate of matching) state.deletedCourseKeys.add(courseKey(candidate));
   storageSet({ [deletedCoursesKeyForHost(state.currentHost)]: [...state.deletedCourseKeys] });
-  refreshAfterCourseEdit(`已删除 ${course.courseName || "课程"}`);
+  refreshAfterCourseEdit(`已排除 ${course.courseName || "课程"} ${teacherLabel(course)}`);
 }
 
 function refreshAfterCourseEdit(message) {
   invalidatePlans();
   renderCurrentView();
-  if (!state.result) {
-    els.resetCourseEdits.disabled = !hasCourseEdits();
-    els.showCalendar.disabled = true;
-    els.planMeta.textContent = "等待课程数据";
-    setStatus(message, "ok");
-    return;
-  }
-  const count = getCandidateCourses().length;
-  setExportEnabled(count > 0);
-  els.generatePlans.disabled = getSchedulableCourses().length === 0;
-  els.showCalendar.disabled = true;
-  els.resetCourseEdits.disabled = !hasCourseEdits();
-  els.planMeta.textContent = count > 0
-    ? getSchedulableCourses().length > 0 ? `当前保留 ${count} 条候选教学班` : "当前只有课程大类，请先爬取教学班"
-    : "当前没有保留的课程";
-  setStatus(`${message}，剩余 ${count} 条`, count > 0 ? "ok" : "warn");
+  setStatus(`${message}，剩余 ${getCandidateCourses().length} 个候选教学班`, "ok");
 }
 
 function invalidatePlans(preservePlanCache = false) {
+  const hadPlans = Boolean(state.planResult);
   state.planResult = null;
   state.activePlanIndex = -1;
   resetPlanControls();
   if (!preservePlanCache) {
-    storageRemove([planCacheKeyForHost(state.currentHost)]);
+    if (hadPlans) closeCalendar();
+    persistPlanSession();
   }
 }
 
@@ -1068,9 +987,10 @@ function hasCourseEdits() {
   return state.excludedCategories.size > 0 || state.deletedCourseKeys.size > 0;
 }
 
-function courseKey(course) {
+function courseKey(course, legacy = false) {
   return [
     course.courseName,
+    ...(legacy ? [] : [course.courseNumber, course.courseTotalNumber, course.classNumber]),
     course.teacher,
     course.weeks,
     course.time,
@@ -1082,7 +1002,7 @@ function courseKey(course) {
 }
 
 function persistCategoryFilters() {
-  return storageSet({ [FILTER_PREFS_KEY]: [...state.excludedCategories] });
+  return storageSet({ [filterKey()]: [...state.excludedCategories] });
 }
 
 function persistGroupCache() {
@@ -1097,15 +1017,16 @@ function persistGroupCache() {
 function persistPlanSession() {
   const key = planCacheKeyForHost(state.currentHost);
   const plans = state.planResult?.plans || [];
-  if (!key) {
+  if (!key || !state.ready) {
     return Promise.resolve();
   }
   if (!plans.length || !state.result) {
-    return storageRemove([key]);
+    return storageSet({ [key]: { preferences: getPlanPreferences(), exportMode: state.exportMode } });
   }
 
   return storageSet({
     [key]: {
+      version: chrome.runtime.getManifest().version,
       resultScrapedAt: state.result.scrapedAt || "",
       resultCourseCount: state.result.courses?.length || 0,
       activePlanIndex: state.activePlanIndex,
@@ -1122,7 +1043,7 @@ function persistPlanSession() {
           label: plan.label,
           metrics: plan.metrics,
           skippedCourses: plan.skippedCourses || [],
-          courseKeys: plan.courses.map(courseKey)
+          courseKeys: plan.courses.map((course) => courseKey(course))
         }))
       }
     }
@@ -1135,49 +1056,31 @@ function getPlanPreferences() {
     strategy: els.strategySelect.value,
     maxDays: els.maxDaysSelect.value,
     earlyPolicy: els.earlyPolicySelect.value,
-    eveningPolicy: els.eveningPolicySelect.value,
-    acceptEvening: els.acceptEveningToggle.checked
+    eveningPolicy: els.eveningPolicySelect.value
   };
 }
 
 function restorePlanSession(saved) {
-  if (!saved || !state.result || saved.resultScrapedAt !== (state.result.scrapedAt || "")
-    || Number(saved.resultCourseCount || 0) !== Number(state.result.courses?.length || 0)) {
-    return;
-  }
-
+  if (!saved) return;
   applyPlanPreferences(saved.preferences);
   state.exportMode = saved.exportMode === "minimal" ? "minimal" : "detailed";
-  document.querySelector(`input[name="exportMode"][value="${state.exportMode}"]`)?.click();
+  document.querySelector(`input[name="exportMode"][value="${state.exportMode}"]`).checked = true;
+  if (!state.result || !saved.planResult || saved.version !== chrome.runtime.getManifest().version
+    || saved.resultScrapedAt !== state.result.scrapedAt
+    || saved.resultCourseCount !== state.result.courses.length) return;
 
-  const coursesByKey = new Map((state.result.courses || []).map((course) => [courseKey(course), course]));
-  const plans = (saved.planResult?.plans || []).map((plan) => ({
-    id: plan.id,
-    label: plan.label,
-    metrics: plan.metrics,
-    skippedCourses: plan.skippedCourses || [],
-    courseKeys: plan.courseKeys || [],
-    courses: (plan.courseKeys || []).map((key) => coursesByKey.get(key)).filter(Boolean)
-  })).filter((plan) => plan.courses.length === plan.courseKeys.length);
-
-  if (!plans.length) {
-    return;
-  }
-
-  state.planResult = {
-    ...(saved.planResult || {}),
-    plans
-  };
+  const prepared = CourseScheduler.prepareCourseGroups(getCandidateCourses());
+  const coursesByKey = new Map(prepared.groups.flatMap((group) =>
+    group.options.map(({ course }) => [courseKey(course), course])
+  ));
+  const plans = saved.planResult.plans.map((plan) => ({
+    ...plan, courses: plan.courseKeys.map((key) => coursesByKey.get(key))
+  })).filter((plan) => plan.courses.length && plan.courses.every(Boolean));
+  if (!plans.length || plans.length !== saved.planResult.plans.length) return;
+  state.planResult = { ...saved.planResult, plans };
   populatePlanSelect(plans);
-  const activeIndex = Number(saved.activePlanIndex);
-  if (Number.isInteger(activeIndex) && activeIndex >= 0 && activeIndex < plans.length) {
-    showPlan(activeIndex);
-  } else {
-    state.activePlanIndex = -1;
-    renderCurrentView();
-    els.showCandidates.disabled = true;
-    els.showCalendar.disabled = true;
-  }
+  if (plans[saved.activePlanIndex]) showPlan(saved.activePlanIndex);
+  else els.planSelect.value = "";
   setStatus(`已恢复 ${plans.length} 份排课方案`, "ok");
 }
 
@@ -1192,9 +1095,7 @@ function applyPlanPreferences(preferences = {}) {
   setSelectValue(els.maxDaysSelect, preferences.maxDays);
   setSelectValue(els.earlyPolicySelect, preferences.earlyPolicy);
   setSelectValue(els.eveningPolicySelect, preferences.eveningPolicy);
-  if (typeof preferences.acceptEvening === "boolean") {
-    els.acceptEveningToggle.checked = preferences.acceptEvening;
-  }
+  if (preferences.acceptEvening === false) els.eveningPolicySelect.value = "forbid";
   togglePlanningMode();
 }
 
@@ -1213,7 +1114,7 @@ function setStatus(text, tone) {
   els.status.className = `status ${tone || ""}`.trim();
 }
 
-function sendToActiveTab(type, payload = {}) {
+async function sendToActiveTab(type, payload = {}) {
   if (!state.activeTabId) {
     return Promise.reject(new Error("没有找到当前标签页"));
   }
@@ -1227,21 +1128,15 @@ function sendToActiveTab(type, payload = {}) {
     payload
   };
 
-  return postMessageToActiveTab(message)
-    .then(async (response) => {
-      if (response?.ok === false && isStaleContentScriptError(response.error)) {
-        await injectContentScript();
-        return postMessageToActiveTab(message);
-      }
-      return response;
-    })
-    .catch(async (error) => {
-      if (!canInjectContentScript()) {
-        throw error;
-      }
-      await injectContentScript();
-      return postMessageToActiveTab(message);
-    });
+  try {
+    const response = await postMessageToActiveTab(message);
+    if (response?.ok !== false || !isStaleContentScriptError(response.error)) return response;
+  } catch (error) {
+    // Never repeat a partly completed job when a message port closes during navigation.
+    if (!canInjectContentScript() || !/receiving end does not exist/i.test(error.message)) throw error;
+  }
+  await injectContentScript();
+  return postMessageToActiveTab(message);
 }
 
 function postMessageToActiveTab(message) {
@@ -1267,7 +1162,7 @@ function injectContentScript() {
     chrome.scripting.executeScript(
       {
         target: { tabId: state.activeTabId },
-        files: ["content-script.js"]
+        files: ["scheduler.js", "content-script.js"]
       },
       () => {
         const error = chrome.runtime.lastError;

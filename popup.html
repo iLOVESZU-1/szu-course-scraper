@@ -1,185 +1,171 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Course Scraper</title>
-    <link rel="stylesheet" href="popup.css" />
-    <script src="scheduler.js" defer></script>
-    <script src="popup.js" defer></script>
-  </head>
-  <body>
-    <header class="app-header">
-      <div>
-        <h1>选课助手</h1>
-        <p id="hostLabel">当前网页</p>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>深大排课助手</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="scheduler.js" defer></script>
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <header>
+    <svg width="38" height="38" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+      <rect width="40" height="40" rx="12" fill="#08796a"/>
+      <g stroke="white" stroke-width="2" stroke-linecap="round">
+        <rect x="9" y="10.5" width="22" height="20.5" rx="4"/><path d="M15 8v5m10-5v5M9 17h22"/>
+        <path d="m15 24 3.3 3.2L25 21" stroke="#a4ffcf" stroke-width="2.6"/>
+      </g>
+    </svg>
+    <div><h1>深大排课助手</h1><p id="hostLabel">正在检查选课页</p></div>
+    <label class="switch" title="每次加载选课页后，自动展开并读取本页教学班">
+      自动读取<input id="autoToggle" role="switch" type="checkbox" disabled>
+    </label>
+  </header>
+  <nav aria-label="排课步骤">
+    <button data-panel="library" aria-controls="library" aria-pressed="true">
+      <svg viewBox="0 0 24 24"><path d="m3 7 9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>课程库</button>
+    <button data-panel="planner" aria-controls="planner" aria-pressed="false">
+      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 14h2m4 0h2m-8 3h2"/></svg>智能排课</button>
+    <button data-panel="export" aria-controls="export" aria-pressed="false">
+      <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>导出</button>
+  </nav>
+  <main>
+    <section id="library" aria-label="课程库">
+      <div class="actions">
+        <button id="scanCourseGroups" class="primary" disabled>读取本页课程</button>
+        <button id="scanAllPages" disabled>读取全部页面</button>
+        <button id="optionsButton" aria-expanded="false" aria-controls="crawlOptions">
+          <svg viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.3"/><circle cx="15" cy="17" r="2.3"/></svg>翻页设置</button>
       </div>
-      <label class="switch" title="打开后，此网站页面加载完成会自动爬取一次">
-        <input id="autoToggle" type="checkbox" />
-        <span class="track"><span class="thumb"></span></span>
-        <span class="switch-text">自动</span>
-      </label>
-    </header>
-
-    <main>
-      <section class="actions" aria-label="爬取操作">
-        <button id="scanCourseGroups" type="button">读取本页大类</button>
-        <button id="scanAllPages" class="accent-action" type="button">读取全部页面</button>
-        <button id="expandAndScrape" type="button" disabled>爬取本页已选</button>
-        <button id="expandAllPages" class="primary" type="button" disabled>爬取全部已选</button>
-      </section>
-
-      <details class="crawl-options">
-        <summary>翻页与筛选</summary>
-        <div class="crawl-options-grid">
-          <label>最多页数 <input id="crawlPageLimit" type="number" min="1" max="50" value="50" /></label>
-          <label>翻页间隔（秒） <input id="crawlDelaySeconds" type="number" min="0.5" max="15" step="0.5" value="0.5" /></label>
-          <label class="regex-option">课程正则 <input id="crawlCourseRegex" type="text" placeholder="数学|英语" /></label>
+      <div class="settings" id="crawlOptions" hidden>
+        <label>最多页数<input id="crawlPageLimit" type="number" min="1" max="50" value="50"></label>
+        <label>间隔（秒）<input id="crawlDelaySeconds" type="number" min="0.5" max="15" step="0.5" value="0.5"></label>
+        <label>跨页课程匹配（正则）<input id="crawlCourseRegex" type="text" placeholder="数学|英语"></label>
+      </div>
+      <div id="welcome" class="empty-state">
+        <svg viewBox="0 0 212 122" width="212" height="122" aria-hidden="true">
+          <ellipse cx="106" cy="112" rx="78" ry="5" fill="#e6efec"/>
+          <g transform="rotate(-7 97 63)">
+            <rect x="34" y="15" width="128" height="88" rx="10" fill="#d9f4ed" stroke="#99ccbf"/>
+            <path d="M50 32h30m-30 11h56" stroke="#74c0ae" stroke-width="4" stroke-linecap="round"/>
+          </g>
+          <g transform="translate(53 22)">
+            <rect width="128" height="87" rx="10" fill="#fff" stroke="#a9c8c3"/>
+            <path d="M0 23h128M12 42h104M12 61h104M32 23v55M53 23v55M74 23v55M95 23v55" stroke="#dfebe9"/>
+            <g fill="#128979"><rect x="12" y="9" width="37" height="5" rx="2.5"/><rect x="15" y="28" width="14" height="28" rx="3"/><rect x="77" y="47" width="15" height="27" rx="3"/></g>
+            <g fill="#8ccfc1"><rect x="56" y="28" width="15" height="10" rx="3"/><rect x="35" y="46" width="15" height="11" rx="3"/></g>
+            <rect x="98" y="28" width="15" height="29" rx="3" fill="#fec676"/>
+            <circle cx="118" cy="77" r="16" fill="#0b7c6d" stroke="white" stroke-width="3"/>
+            <path d="m111 77 5 5 9-10" fill="none" stroke="#fff" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round"/>
+          </g>
+          <path d="M188 11v12m-6-6h12M17 71v8m-4-4h8" stroke="#ecac4b" stroke-width="3" stroke-linecap="round"/>
+        </svg>
+        <h2 id="welcomeTitle">从选课页读取课程</h2>
+        <p id="welcomeText">读取本页或全部页面，勾选想上的课，再获取教学班。</p>
+      </div>
+      <section id="groupPicker" hidden>
+        <div class="search-row">
+          <input type="search" id="groupSearch" placeholder="搜索课程名、课程号或类别" aria-label="搜索课程">
+          <button id="clearGroupCache" class="link danger">清空列表</button>
         </div>
-      </details>
-
-      <section id="groupPicker" class="group-picker" aria-label="选择课程大类" hidden>
-        <div class="section-head">
-          <h2><span id="groupCount">0</span> 个课程大类</h2>
-          <div class="inline-actions">
-            <button id="selectAllGroups" class="text-button" type="button">全选</button>
-            <button id="clearAllGroups" class="text-button" type="button">取消全选</button>
-            <button id="clearGroupCache" class="text-button danger-text" type="button">清空列表</button>
-          </div>
+        <div class="group-head line">
+          <h2>课程大类 <span id="groupCount">0</span></h2>
+          <button id="selectAllGroups" class="link">全选</button>
+          <button id="clearAllGroups" class="link">取消全选</button>
         </div>
-        <div id="groupList" class="group-list"></div>
-        <div id="selectedGroupCount" class="plan-meta">已勾选 0 个大类</div>
-      </section>
-
-      <section id="status" class="status" role="status">等待爬取课程数据</section>
-
-      <section class="result-toolbar">
-        <div class="result-head">
-          <div>
-            <strong id="countLabel">0</strong>
-            <span>门课程</span>
-            <span class="credit-summary"> · <strong id="creditLabel">0</strong> 学分</span>
-          </div>
-          <span id="timeLabel">尚无结果</span>
-        </div>
-        <button id="clearAllCache" class="clear-cache-button" type="button">清空缓存</button>
-      </section>
-
-      <section class="course-filters" aria-label="排除课程类别">
-        <div class="section-head">
-          <h2>排除课程</h2>
-          <button id="resetCourseEdits" class="text-button" type="button" disabled>全部恢复</button>
-        </div>
-        <div class="filter-grid">
-          <label><input id="filterPublicElective" type="checkbox" />去除公共选修课</label>
-          <label><input id="filterPublicRequired" type="checkbox" />去除公共必修课</label>
-          <label><input id="filterProfessionalElective" type="checkbox" />去除专业选修课</label>
-          <label><input id="filterProfessionalRequired" type="checkbox" />去除专业必修课</label>
-          <label><input id="filterSports" type="checkbox" />去除体育类</label>
-          <label><input id="filterMooc" type="checkbox" />去除 MOOC 类</label>
+        <div id="groupList" tabindex="0" aria-label="课程列表"></div>
+        <div class="line selection">
+          <span id="selectedGroupCount">已选 0 门</span>
+          <button id="expandAndScrape" disabled>获取本页教学班</button>
+          <button id="expandAllPages" class="primary" disabled>获取跨页教学班</button>
         </div>
       </section>
+    </section>
 
-      <section class="planner" aria-label="智能排课">
-        <div class="section-head">
-          <h2>智能排课</h2>
-          <button id="showCandidates" class="text-button" type="button" disabled>查看全部</button>
-        </div>
-        <div class="planner-controls">
-          <label class="mode-picker">排课模式
-            <select id="planningMode" aria-label="排课模式">
-              <option value="simple">简单排课</option>
-              <option value="advanced">高级自定义排课</option>
-            </select>
-          </label>
-          <select id="strategySelect" aria-label="排课策略">
-            <option value="compact">最少上课天数</option>
-            <option value="no-early">尽量避开1-2节</option>
-            <option value="max-courses">最多课程数</option>
-          </select>
-          <button id="generatePlans" class="primary" type="button" disabled>生成方案</button>
-        </div>
-        <select id="planSelect" aria-label="选择排课方案" disabled>
-          <option value="">尚未生成方案</option>
+    <section id="planner" aria-label="智能排课" hidden>
+      <div class="planner-controls">
+        <select id="planningMode" aria-label="排课模式">
+          <option value="simple">简单排课</option><option value="advanced">自定义排课</option>
         </select>
-        <div id="planMeta" class="plan-meta">等待课程数据</div>
-        <details id="advancedOptions" class="advanced-options" hidden>
-          <summary>高级自定义</summary>
-          <div class="advanced-grid">
-            <label>最多上课天数
-              <select id="maxDaysSelect">
-                <option value="0">不限</option>
-                <option value="1">最多1天</option>
-                <option value="2">最多2天</option>
-                <option value="3">最多3天</option>
-                <option value="4">最多4天</option>
-                <option value="5">最多5天</option>
-                <option value="6">最多6天</option>
-                <option value="7">最多7天</option>
-              </select>
-            </label>
-            <label>是否有早八
-              <select id="earlyPolicySelect">
-                <option value="allow">不限</option>
-                <option value="forbid">不安排早八</option>
-                <option value="require">必须有早八</option>
-              </select>
-            </label>
-            <label>是否晚上上课
-              <select id="eveningPolicySelect">
-                <option value="allow">不限</option>
-                <option value="forbid">不安排晚课</option>
-                <option value="require">必须有晚课</option>
-              </select>
-            </label>
-            <label class="advanced-check"><input id="acceptEveningToggle" type="checkbox" checked />接受第11-14节</label>
-          </div>
-        </details>
-        <button id="showCalendar" class="calendar-button" type="button" disabled>网页预览排课方案</button>
-      </section>
-
-      <section class="export-mode" aria-label="导出信息范围">
-        <span>导出内容</span>
-        <div class="segmented">
-          <label>
-            <input type="radio" name="exportMode" value="detailed" checked />
-            <span>详细信息</span>
-          </label>
-          <label>
-            <input type="radio" name="exportMode" value="minimal" />
-            <span>课程名 + 时间</span>
-          </label>
+        <select id="strategySelect" aria-label="排课策略">
+          <option value="compact">最少上课天数</option><option value="no-early">尽量避开第 1–2 节</option><option value="max-courses">最多课程数</option>
+        </select>
+        <button id="generatePlans" class="primary" disabled>生成方案</button>
+      </div>
+      <div id="advancedOptions" class="settings" hidden>
+        <label>上课天数
+          <select id="maxDaysSelect"><option value="0">不限</option>
+            <option value="1">最多 1 天</option><option value="2">最多 2 天</option>
+            <option value="3">最多 3 天</option><option value="4">最多 4 天</option>
+            <option value="5">最多 5 天</option><option value="6">最多 6 天</option>
+            <option value="7">最多 7 天</option>
+          </select>
+        </label>
+        <label>早课（第 1–2 节）
+          <select id="earlyPolicySelect"><option value="allow">不限</option><option value="forbid">不排早课</option><option value="require">必须有早课</option></select>
+        </label>
+        <label>晚课（第 11 节起）
+          <select id="eveningPolicySelect"><option value="allow">不限</option><option value="forbid">不排晚课</option><option value="require">必须有晚课</option></select>
+        </label>
+      </div>
+      <div class="plan-box" id="planBox" hidden>
+        <div class="line">
+          <select id="planSelect" aria-label="切换排课方案" disabled><option value="">尚未生成方案</option></select>
+          <button id="showCalendar" disabled>网页预览</button>
         </div>
-      </section>
-
-      <section class="exports" aria-label="导出">
-        <button id="copyCsv" type="button" disabled>复制 CSV</button>
-        <button id="copyJson" type="button" disabled>复制 JSON</button>
-        <button id="downloadCsv" type="button" disabled>下载 CSV</button>
-        <button id="downloadJson" type="button" disabled>下载 JSON</button>
-        <button id="downloadAllPlans" class="wide" type="button" disabled>下载全部方案 JSON</button>
-      </section>
-
-      <section class="table-wrap" aria-label="课程结果">
-        <table>
-          <thead>
-            <tr>
-              <th>课程名称</th>
-              <th>节数</th>
-              <th>学分</th>
-              <th>老师</th>
-              <th>周数</th>
-              <th>时间</th>
-              <th aria-label="操作"></th>
-            </tr>
-          </thead>
-          <tbody id="courseRows">
-            <tr>
-              <td colspan="7" class="empty">暂无课程数据</td>
-            </tr>
-          </tbody>
+        <div id="planMeta"></div>
+      </div>
+      <div class="line result-head">
+        <h2 id="viewTitle">候选教学班</h2>
+        <span><strong id="countLabel">0</strong> <span id="countUnit">个班</span> · <strong id="creditLabel">0</strong> 学分</span>
+        <button id="showCandidates" class="link" disabled>返回候选</button>
+      </div>
+      <div class="line filter-line">
+        <button id="filterButton" aria-controls="filterOptions" aria-expanded="false" class="link">排除类别 ▾</button>
+        <button id="resetCourseEdits" class="link" disabled>恢复全部</button>
+      </div>
+      <div id="filterOptions" hidden>
+        <label><input id="filterPublicElective" type="checkbox">公共选修课</label>
+        <label><input id="filterPublicRequired" type="checkbox">公共必修课</label>
+        <label><input id="filterProfessionalElective" type="checkbox">专业选修课</label>
+        <label><input id="filterProfessionalRequired" type="checkbox">专业必修课</label>
+        <label><input id="filterSports" type="checkbox">体育类</label>
+        <label><input id="filterMooc" type="checkbox">MOOC</label>
+      </div>
+      <div class="table-wrap">
+        <table><thead><tr><th>课程与教师</th><th>上课安排</th><th>学分</th><th aria-label="排除"></th></tr></thead>
+          <tbody id="courseRows"></tbody>
         </table>
-      </section>
-    </main>
-  </body>
+      </div>
+    </section>
+    <section id="export" aria-label="导出课程" hidden>
+      <h2>导出当前列表</h2><p id="exportScope"></p>
+      <div class="format">
+        <label><input type="radio" name="exportMode" value="detailed" checked>详细信息</label>
+        <label><input type="radio" name="exportMode" value="minimal">仅课程名和时间</label>
+      </div>
+      <div class="line export-row">
+        <div><h2>CSV 表格</h2><p>适用于 Excel、WPS</p></div>
+        <button id="copyCsv" disabled>复制 CSV</button><button id="downloadCsv" class="primary" disabled>下载 CSV</button>
+      </div>
+      <div class="line export-row">
+        <div><h2>JSON 数据</h2><p>保留每个教学班的课程信息</p></div>
+        <button id="copyJson" disabled>复制 JSON</button><button id="downloadJson" class="primary" disabled>下载 JSON</button>
+      </div>
+      <button id="downloadAllPlans" disabled>下载全部排课方案（JSON）</button>
+    </section>
+  </main>
+  <footer>
+    <div class="status" id="status" role="status">正在连接选课页</div>
+    <div class="line footnote">
+      <span id="timeLabel">仅供排课参考，不提交选课</span>
+      <button id="clearAllCache" class="link danger" disabled>清空缓存</button>
+    </div>
+  </footer>
+  <dialog id="confirmClear">
+    <h2 id="confirmTitle">清空缓存</h2><p id="confirmText"></p>
+    <form method="dialog"><button value="no" autofocus>取消</button><button class="danger-solid" value="yes">确认清空</button></form>
+  </dialog>
+</body>
 </html>

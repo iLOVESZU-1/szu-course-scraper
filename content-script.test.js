@@ -1,0 +1,340 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { version, content_scripts } = require("./manifest.json");
+const { JSDOM, VirtualConsole } = require("jsdom");
+
+// Execute the extension's public message handler on local SZU fixtures only.
+function scraper(t, html) {
+  const saved = {};
+  const messages = [];
+  const errors = [];
+  let listener;
+  const virtualConsole = new VirtualConsole();
+  virtualConsole.on("jsdomError", (error) => errors.push(error));
+  const dom = new JSDOM(html, {
+    url: "https://bkxk.szu.edu.cn/selection?token=fake-token#secret",
+    runScripts: "outside-only", virtualConsole
+  });
+  const { window } = dom;
+  t.after(() => {
+    window.close();
+    assert.deepEqual(errors, []);
+  });
+  // jsdom doesn't do layout. Respect hidden ancestors when emulating a box.
+  window.HTMLElement.prototype.getBoundingClientRect = function () {
+    return this.closest("[hidden]") ? new window.DOMRect() : new window.DOMRect(0, 0, 40, 20);
+  };
+  window.setTimeout = (fn) => {
+    if (fn.name !== "checkAutoScrape") queueMicrotask(fn);
+  };
+  window.chrome = {
+    runtime: {
+      getManifest: () => ({ version }),
+      onMessage: { addListener: (fn) => { listener = fn; } },
+      sendMessage: (message, done) => { messages.push(message); done(); }
+    },
+    storage: { local: {
+      get: (_, done) => done(saved),
+      set: (items, done) => { Object.assign(saved, items); done(); }
+    } }
+  };
+  for (const file of content_scripts[0].js) {
+    vm.runInContext(fs.readFileSync(require.resolve("./" + file), "utf8"), dom.getInternalVMContext(), { filename: file });
+  }
+  const send = (type, payload = {}) => new Promise((resolve, reject) => {
+    const accepted = listener({ source: "course-scraper-popup:" + version, type, payload }, {}, resolve);
+    if (!accepted) reject(new Error("Popup and content-script versions differ"));
+  });
+  return { send, messages, saved, window, document: window.document };
+}
+
+async function calendar(t) {
+  const { window, document, send } = scraper(t, "<main></main>");
+  // Capture the closed root only in this isolated jsdom instance.
+  const attach = window.Element.prototype.attachShadow;
+  let root;
+  window.Element.prototype.attachShadow = function (options) {
+    root = attach.call(this, options);
+    return root;
+  };
+  const courses = ["单", "双"].map((parity) => ({
+    courseName: parity + "周课程",
+    ...window.CourseScheduler.parseSchedule(`1-17周(${parity}) 星期七 15节`)[0]
+  }));
+  assert.equal((await send("SHOW_CALENDAR", { courses })).ok, true);
+  return { window, document, send, root, courses };
+}
+
+test("calendar separates alternate-week classes sharing the last period on Sunday", async (t) => {
+  const { root } = await calendar(t);
+  const cards = [...root.querySelectorAll(".course")];
+  assert.equal(cards.length, 2);
+  assert.notEqual(cards[0].style.gridColumn, cards[1].style.gridColumn);
+  const period = [...root.querySelectorAll(".period")].find((node) => node.textContent === "15");
+  for (const card of cards) {
+    assert.match(card.title, /周日 第 15 节/);
+    assert.equal(card.style.gridRow.split("/")[0].trim(), period.style.gridRow);
+  }
+});
+
+test("calendar keeps the selected week when changing plans and stays closed after dismissal", async (t) => {
+  const { window, document, send, root, courses } = await calendar(t);
+  const week = root.querySelector("select");
+  const names = () => Array.from(root.querySelectorAll(".course strong"), (node) => node.textContent);
+  week.value = "2";
+  week.dispatchEvent(new window.Event("change"));
+  assert.deepEqual(names(), ["双周课程"]);
+  const replacement = [courses[0], { ...courses[1], courseName: "新课" }];
+  assert.equal((await send("UPDATE_CALENDAR", { courses: replacement })).updated, true);
+  assert.equal(root.querySelector("select").value, "2");
+  assert.deepEqual(names(), ["新课"]);
+  week.value = "17";
+  week.dispatchEvent(new window.Event("change"));
+  assert.deepEqual(names(), ["单周课程"]);
+  root.querySelector("button[aria-label='关闭课表']").click();
+  assert.equal((await send("UPDATE_CALENDAR", { courses })).updated, false);
+  assert.equal(document.getElementById("course-scraper-calendar"), null);
+});
+
+function publicList(t, startPage = 1) {
+  const page = scraper(t, `
+    <section class="public-list"><div class="cv-body"><div class="cv-row">
+      <span class="cv-number-col"></span>
+      <span class="cv-title-col">课程与教学论 [冲突]</span>
+      <span class="cv-time-col">星期一 1-2节
+        星期三 5-6节</span>
+      <span class="cv-credit-col">2.5</span>
+      <span class="cv-teacher-col">王老师</span>
+    </div></div></section>
+    <nav><a id="publicUp">上一页</a> <span></span> <a id="publicDown">下一页</a></nav>`);
+  const { document } = page;
+  const clicks = [];
+  function update(number) {
+    document.querySelector("nav span").textContent = "共2页数据，当前第" + number + "页。";
+    document.querySelector(".cv-number-col").textContent = "1234567890[0" + number + "]";
+  }
+  update(startPage);
+  document.getElementById("publicDown").onclick = () => { clicks.push("next"); update(2); };
+  document.getElementById("publicUp").onclick = () => { clicks.push("back"); update(1); };
+  return { ...page, clicks };
+}
+
+test("direct public courses survive popup close, preserve weekday labels and omit login URLs", async (t) => {
+  const { send, saved } = publicList(t);
+  const { result } = await send("SCAN_COURSE_GROUPS");
+  assert.equal(result.directPublic, true);
+  assert.equal(result.courses[0].courseName, "课程与教学论");
+  assert.equal(result.courses[0].time, "星期一 1-2节；星期三 5-6节");
+  assert.equal(saved["courseScraper:last:bkxk.szu.edu.cn"], result);
+  assert.doesNotMatch(JSON.stringify(saved), /fake-token|secret/);
+});
+
+test("page limit is checked before clicking next", async (t) => {
+  const { send, clicks } = publicList(t);
+  const data = await send("SCAN_COURSE_GROUPS_ALL_PAGES", { maxPages: 1 });
+  assert.equal(data.pages, 1);
+  assert.deepEqual(clicks, []);
+});
+
+test("a full scan requested from page two starts with the classes on page one", async (t) => {
+  const { send, clicks } = publicList(t, 2);
+  const { result, pages } = await send("SCAN_COURSE_GROUPS_ALL_PAGES");
+  assert.equal(pages, 2);
+  assert.deepEqual(Array.from(result.courses, (course) => course.classNumber), ["01", "02"]);
+  assert.deepEqual(clicks, ["back", "next", "back"]);
+});
+
+test("if the page cannot be rewound the previous scan is preserved", async (t) => {
+  const { send, document, saved } = publicList(t, 2);
+  const { result } = await send("SCAN_COURSE_GROUPS");
+  document.getElementById("publicUp").onclick = () => {};
+  const scan = await send("SCAN_COURSE_GROUPS_ALL_PAGES");
+  assert.equal(scan.ok, false);
+  assert.match(scan.error, /未能返回第一页/);
+  assert.equal(saved["courseScraper:lastResult"], result);
+});
+
+test("a stalled next page cannot replace cached results with a partial scan", async (t) => {
+  const { send, document, saved } = publicList(t);
+  const { result } = await send("SCAN_COURSE_GROUPS_ALL_PAGES");
+  document.getElementById("publicDown").onclick = () => {};
+  const failed = await send("SCAN_COURSE_GROUPS_ALL_PAGES");
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /第 2 页未加载/);
+  assert.equal(saved["courseScraper:lastResult"], result);
+  assert.equal(result.courses.length, 2);
+});
+
+test("distinct section numbers survive pagination, with a single scan at a time", async (t) => {
+  const { send, clicks, saved } = publicList(t);
+  const pending = send("SCAN_COURSE_GROUPS_ALL_PAGES", { maxPages: 8 });
+  assert.equal((await send("SCAN_COURSE_GROUPS_ALL_PAGES")).ok, false);
+  const data = await pending;
+  assert.equal(data.result.count, 2);
+  assert.equal(data.result.courses[1].classNumber, "02");
+  assert.equal(data.result.courses[1].courseNumber, "1234567890");
+  assert.deepEqual(clicks, ["next", "back"]);
+  assert.equal(saved["courseScraper:lastResult"], data.result);
+});
+
+function courseList(t, action = "showClasses()") {
+  const page = scraper(t, `
+    <div class="cv-body" id="recommendBody"><div class="cv-row">
+      <div class="cv-num">1000000003 <span class="cv-detail">课程详情</span></div>
+      <div>87654321</div>
+      <div class="cv-course">课程与教学论</div>
+      <div class="cv-class" onclick="${action}">2</div>
+      <div class="cv-credit-col">3</div>
+      <section hidden></section>
+    </div></div>`);
+  const { document } = page;
+  const clicks = [];
+  const panel = document.querySelector("section");
+  panel.innerHTML = ["01", "02"].map((number) => `
+    <div class="cv-course-card"><div class="cv-info">
+      <h5><span class="cv-info-title">[${number}]周老师</span></h5>
+      <div title="时间">· 1-17周 星期二 1-2节 教室甲
+        · 2-16周(双) 星期四 3-4节 教室乙</div>
+      <div class="cv-caption-text">选课说明：第5周</div>
+    </div></div>`).join("");
+  document.querySelector(".cv-class").addEventListener("click", () => {
+    clicks.push("click");
+    panel.hidden = !panel.hidden;
+  });
+  document.querySelector(".cv-detail").addEventListener("click", () => clicks.push("detail"));
+  return { ...page, clicks };
+}
+
+test("group selection reads only its own cards, retaining numbers and alternating weeks", async (t) => {
+  const { send, clicks, saved } = courseList(t, "showClasses()");
+  const { groups } = await send("SCAN_COURSE_GROUPS");
+  assert.equal(groups[0].key, "1000000003|课程与教学论");
+  assert.equal((await send("EXPAND_SELECTED_COURSES", { selectedGroupKeys: [groups[0].key] })).accepted, true);
+  await new Promise(setImmediate);
+  assert.deepEqual(clicks, ["click"]);
+  const { courses } = saved["courseScraper:lastResult"];
+  assert.equal(courses.length, 2);
+  assert.equal(courses[0].courseNumber, "1000000003");
+  assert.equal(courses[0].courseTotalNumber, "87654321");
+  assert.equal(courses[0].classNumber, "01");
+  assert.equal(courses[0].teacher, "周老师");
+  assert.equal(courses[0].weeks, "1-17周、2-16周(双)");
+  assert.equal(courses[0].time, "1-17周 星期二 1-2节 教室甲；2-16周(双) 星期四 3-4节 教室乙");
+  assert.doesNotMatch(courses[0].rawText, /\[02\]/);
+});
+
+test("group scan can be recovered after closing the popup without retaining the URL", async (t) => {
+  const { send, saved, clicks } = courseList(t);
+  const data = await send("SCAN_COURSE_GROUPS_ALL_PAGES", { maxPages: 1 });
+  assert.equal(saved["courseScraper:scanned:bkxk.szu.edu.cn"], data.groups);
+  assert.doesNotMatch(JSON.stringify(saved), /fake-token|secret/);
+  assert.deepEqual(clicks, []);
+});
+
+function pagedCourseList(t, startPage) {
+  const list = courseList(t);
+  const { document, clicks } = list;
+  const pager = document.createElement("nav");
+  pager.innerHTML = '<a id="recommendUp">上一页</a><span></span><a id="recommendDown">下一页</a>';
+  document.body.append(pager);
+  const render = (page) => {
+    document.querySelector(".cv-row").setAttribute("coursenumber", "100000000" + page);
+    document.querySelector("section").hidden = true;
+    pager.querySelector("span").textContent = "共2页数据，当前第" + page + "页。";
+  };
+  render(startPage);
+  document.getElementById("recommendDown").onclick = () => { clicks.push("next"); render(2); };
+  document.getElementById("recommendUp").onclick = () => { clicks.push("back"); render(1); };
+  return list;
+}
+
+test("only expands a selected group on the second page and returns to page one", async (t) => {
+  const { send, saved, clicks } = pagedCourseList(t, 1);
+  await send("EXPAND_SELECTED_COURSES_ALL_PAGES", { selectedGroupKeys: ["1000000002|课程与教学论"] });
+  await new Promise(setImmediate);
+  const result = saved["courseScraper:lastResult"];
+  assert.equal(result.count, 2);
+  assert.equal(result.pageCount, 2);
+  assert.ok(result.courses.every(({ courseNumber }) => courseNumber === "1000000002"));
+  assert.deepEqual(clicks, ["next", "click", "back"]);
+});
+
+test("a full expansion from page two includes selected groups on page one", async (t) => {
+  const { send, saved, clicks } = pagedCourseList(t, 2);
+  await send("EXPAND_SELECTED_COURSES_ALL_PAGES", { selectedGroupKeys: ["1000000001|课程与教学论"] });
+  await new Promise(setImmediate);
+  const result = saved["courseScraper:lastResult"];
+  assert.equal(result.count, 2);
+  assert.ok(result.courses.every(({ courseNumber }) => courseNumber === "1000000001"));
+  assert.deepEqual(clicks, ["back", "click", "next", "back"]);
+});
+
+test("a disabled back button on page two stops expansion without replacing class data", async (t) => {
+  const { send, saved, clicks, document, messages } = pagedCourseList(t, 2);
+  const previous = { courses: [{ courseName: "数学" }] };
+  saved["courseScraper:lastResult"] = previous;
+  document.getElementById("recommendUp").setAttribute("aria-disabled", "true");
+  await send("EXPAND_SELECTED_COURSES_ALL_PAGES", { selectedGroupKeys: ["1000000002|课程与教学论"] });
+  await new Promise(setImmediate);
+  assert.equal(messages.at(-1).type, "SCRAPE_ERROR");
+  assert.match(messages.at(-1).error, /未能返回第一页/);
+  assert.equal(saved["courseScraper:lastResult"], previous);
+  assert.deepEqual(clicks, []);
+});
+
+test("rescanning replaces a changed section and does not merge another host's cache", async (t) => {
+  const { send, saved } = courseList(t);
+  const key = "courseScraper:last:bkxk.szu.edu.cn";
+  const stale = { courseName: "课程与教学论", courseNumber: "1000000003", time: "星期四 1-2节" };
+  const kept = { courseName: "数学", courseNumber: "9900000000" };
+  saved[key] = { accumulatedSelection: true, courses: [stale, { ...stale, courseNumber: "" }, kept] };
+  const payload = { selectedGroupKeys: ["1000000003|课程与教学论"] };
+  await send("EXPAND_SELECTED_COURSES", payload);
+  await new Promise(setImmediate);
+  assert.equal(saved[key].count, 3);
+  assert.equal(saved[key].courses[0].courseName, "数学");
+  delete saved[key];
+  saved["courseScraper:lastResult"].url = "https://bkxk.webvpn.szu.edu.cn";
+  await send("EXPAND_SELECTED_COURSES", payload);
+  await new Promise(setImmediate);
+  assert.equal(saved[key].count, 2);
+});
+
+test("failed storage writes report an error instead of a successful scan", async (t) => {
+  const { send, window } = publicList(t);
+  window.chrome.storage.local.set = (_, done) => {
+    window.chrome.runtime.lastError = { message: "quota exceeded" };
+    done();
+  };
+  const response = await send("SCAN_COURSE_GROUPS");
+  assert.equal(response.ok, false);
+  assert.match(response.error, /无法保存/);
+});
+
+test("invalid filters and expired sessions stop without clicking or losing prior data", async (t) => {
+  const { send, clicks, saved, document } = publicList(t);
+  const previous = await send("SCAN_COURSE_GROUPS");
+  const invalid = await send("SCAN_COURSE_GROUPS_ALL_PAGES", { courseRegex: "[" });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /正则/);
+  const password = document.createElement("input");
+  password.type = "password";
+  document.body.append(password);
+  const expired = await send("SCAN_COURSE_GROUPS_ALL_PAGES");
+  assert.equal(expired.ok, false);
+  assert.match(expired.error, /登录/);
+  assert.equal(saved["courseScraper:lastResult"], previous.result);
+  assert.deepEqual(clicks, []);
+});
+
+test("enrollment actions are never clicked even if styled as a course count", async (t) => {
+  const { send, clicks, saved, messages } = courseList(t, "selectCourse()");
+  const { groups } = await send("SCAN_COURSE_GROUPS");
+  await send("EXPAND_SELECTED_COURSES", { selectedGroupKeys: [groups[0].key] });
+  await new Promise(setImmediate);
+  assert.equal(messages.at(-1).type, "SCRAPE_ERROR");
+  assert.deepEqual(clicks, []);
+  assert.deepEqual(saved, {});
+});

@@ -1,88 +1,113 @@
 (() => {
   const DAY_LABELS = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
-  const DAY_PATTERNS = [
-    [/(?:星期|周|礼拜)一/, 1],
-    [/(?:星期|周|礼拜)二/, 2],
-    [/(?:星期|周|礼拜)三/, 3],
-    [/(?:星期|周|礼拜)四/, 4],
-    [/(?:星期|周|礼拜)五/, 5],
-    [/(?:星期|周|礼拜)六/, 6],
-    [/(?:星期|周|礼拜)(?:日|天|七)/, 7]
-  ];
-  const WEEK_RE = /(\d{1,2})(?:\s*[-~至到–—]\s*(\d{1,2}))?\s*周(?:\s*[（(]?\s*(单|双)\s*[)）]?)?/g;
-  const SECTION_RE = /(?:第\s*)?(\d{1,2})(?:\s*[-~至到–—]\s*(\d{1,2}))?\s*节/g;
+  const DAY_NUMBERS = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7, 七: 7 };
+  const DAY_RE = /(?:星期|周|礼拜)\s*([一二三四五六日天七])/g;
+  const RANGE = /(?:第\s*)?\d{1,2}(?:\s*-\s*\d{1,2})?/.source;
+  const RANGE_LIST = "(?<!\\d)(" + RANGE + "(?:\\s*[,、]\\s*" + RANGE + ")*)\\s*";
+  const WEEK_RE = new RegExp(RANGE_LIST + /(?:\(?([单双])\)?\s*)?周(?:\s*\(?\s*([单双]))?/.source, "g");
+  const SECTION_RE = new RegExp(RANGE_LIST + "节", "g");
+  const BARE_LIST_RE = new RegExp("^" + RANGE_LIST + "$");
   const DEFAULT_WEEK_MASK = buildWeekMask(1, 30);
+  const ODD_WEEKS = 0x15555555;
+  const EVEN_WEEKS = DEFAULT_WEEK_MASK ^ ODD_WEEKS;
   const MAX_BEAM_WIDTH = 1200;
 
-  function parseSchedule(value) {
-    const text = String(value || "").replace(/\u00a0/g, " ").replace(/\r/g, "\n").trim();
-    if (!text) {
-      return [];
-    }
+  function normalizeTime(value) {
+    return String(value || "").normalize("NFKC").replace(/[~至到–—]/g, "-").trim();
+  }
 
-    const chunks = text
-      .split(/[；;\n]+/)
-      .map((chunk) => chunk.replace(/^\s*[·•]\s*/, "").trim())
-      .filter(Boolean);
+  // Some source cells flatten multiple meeting times into one line. A week
+  // prefix after a period belongs to the next day; a suffix stays on its day.
+  function* splitDays(line) {
+    const days = [...line.matchAll(DAY_RE)];
+    let start = 0;
+    if (days.length > 1) {
+      const prefix = parseWeekMask(line.slice(0, days[0].index)) !== null;
+      for (const day of days.slice(1)) {
+        const current = line.slice(start, day.index);
+        const last = prefix && [...current.matchAll(SECTION_RE)].at(-1);
+        const end = last ? start + last.index + last[0].length : day.index;
+        yield line.slice(start, end);
+        start = end;
+      }
+    }
+    yield line.slice(start);
+  }
+
+  function parseSchedule(value, weeks = "", sections = "") {
+    const text = normalizeTime(value);
+    const weekText = normalizeTime(weeks);
+    const sectionText = normalizeTime(sections);
+    const fallbackWeeks = parseWeekMask(BARE_LIST_RE.test(weekText) ? weekText + "周" : weekText) ?? DEFAULT_WEEK_MASK;
+    const fallbackSections = text.match(SECTION_RE) ? [] : parseSectionRanges(
+      BARE_LIST_RE.test(sectionText) ? sectionText + "节" : sectionText
+    );
     const sessions = [];
-    let pendingWeekMask = 0;
-
-    for (const chunk of chunks) {
-      const chunkWeekMask = parseWeekMask(chunk);
-      const day = parseDay(chunk);
-      const sectionRanges = parseSectionRanges(chunk);
-
-      if (!day || !sectionRanges.length) {
-        if (chunkWeekMask) {
-          pendingWeekMask |= chunkWeekMask;
+    let pendingWeekMask = null;
+    let pendingDay = 0;
+    for (const line of text.split(/[;\r\n]+/)) {
+      let weekMask = fallbackWeeks;
+      for (const chunk of splitDays(line)) {
+        const mask = parseWeekMask(chunk);
+        if (mask !== null) {
+          pendingWeekMask = (pendingWeekMask ?? 0) | mask;
         }
-        continue;
-      }
-
-      const weekMask = pendingWeekMask | chunkWeekMask || DEFAULT_WEEK_MASK;
-      pendingWeekMask = 0;
-      for (const [start, end] of sectionRanges) {
-        sessions.push({ day, start, end, weekMask });
+        const day = chunk.matchAll(DAY_RE).next().value?.[1];
+        if (day) {
+          pendingDay = DAY_NUMBERS[day];
+        }
+        const ranges = fallbackSections.length ? fallbackSections : parseSectionRanges(chunk);
+        if (!pendingDay || !ranges.length) {
+          continue;
+        }
+        weekMask = pendingWeekMask ?? weekMask;
+        if (weekMask) {
+          for (const [start, end] of ranges) {
+            sessions.push({ day: pendingDay, start, end, weekMask });
+          }
+        }
+        pendingWeekMask = null;
+        pendingDay = 0;
       }
     }
-
     return dedupeSessions(sessions);
   }
 
-  function parseDay(text) {
-    for (const [pattern, day] of DAY_PATTERNS) {
-      if (pattern.test(text)) {
-        return day;
+  function* rangesIn(list) {
+    for (const [, from, to = from] of list.matchAll(/(\d+)(?:\s*-\s*(\d+))?/g)) {
+      const start = Number(from);
+      const end = Number(to);
+      if (start >= 1 && end >= start && end <= 30) {
+        yield [start, end];
       }
     }
-    return 0;
   }
 
   function parseWeekMask(text) {
-    let mask = 0;
-    WEEK_RE.lastIndex = 0;
-    for (const match of text.matchAll(WEEK_RE)) {
-      const start = Number(match[1]);
-      const end = Number(match[2] || match[1]);
-      const parity = match[3] || "";
-      for (let week = start; week <= end && week <= 30; week += 1) {
-        if ((parity === "单" && week % 2 === 0) || (parity === "双" && week % 2 !== 0)) {
-          continue;
-        }
-        mask |= 1 << (week - 1);
+    let mask = null;
+    for (const [, list, before, after] of text.matchAll(WEEK_RE)) {
+      const parity = before || after;
+      const allowed = parity === "单" ? ODD_WEEKS : parity === "双" ? EVEN_WEEKS : DEFAULT_WEEK_MASK;
+      mask ??= 0;
+      for (const [start, end] of rangesIn(list)) {
+        mask |= buildWeekMask(start, end) & allowed;
       }
     }
+    if (mask === null && /单周/.test(text)) return ODD_WEEKS;
+    if (mask === null && /双周/.test(text)) return EVEN_WEEKS;
     return mask;
   }
 
   function parseSectionRanges(text) {
     const ranges = [];
-    SECTION_RE.lastIndex = 0;
-    for (const match of text.matchAll(SECTION_RE)) {
-      const start = Number(match[1]);
-      const end = Number(match[2] || match[1]);
-      if (start >= 1 && end >= start && end <= 30) {
-        ranges.push([start, end]);
+    for (const [, list] of text.matchAll(SECTION_RE)) {
+      for (const [start, end] of rangesIn(list)) {
+        const previous = ranges.at(-1);
+        if (previous && previous[1] + 1 === start) {
+          previous[1] = end;
+        } else {
+          ranges.push([start, end]);
+        }
       }
     }
     return ranges;
@@ -94,6 +119,27 @@
       mask |= 1 << (week - 1);
     }
     return mask;
+  }
+
+  function weekMaskLabel(mask) {
+    if (!mask) return "";
+    if (mask === DEFAULT_WEEK_MASK) return "每周";
+    if (mask === ODD_WEEKS) return "单周";
+    if (mask === EVEN_WEEKS) return "双周";
+    const weeks = [];
+    for (let week = 1; week <= 30; week += 1) {
+      if (mask & (1 << (week - 1))) weeks.push(week);
+    }
+    if (weeks.length >= 3 && weeks.every((week, i) => week === weeks[0] + i * 2)) {
+      return `${weeks[0]}-${weeks.at(-1)}周（${weeks[0] % 2 ? "单" : "双"}）`;
+    }
+    const ranges = [];
+    for (let i = 0; i < weeks.length; i += 1) {
+      const start = weeks[i];
+      while (weeks[i + 1] === weeks[i] + 1) i += 1;
+      ranges.push(start === weeks[i] ? `${start}周` : `${start}-${weeks[i]}周`);
+    }
+    return ranges.join("、");
   }
 
   function dedupeSessions(sessions) {
@@ -116,8 +162,12 @@
     return sessions.map(sessionKey).sort().join("|");
   }
 
+  function courseSessions(course) {
+    return parseSchedule(course?.time, course?.weeks, course?.sections);
+  }
+
   function compactTime(course) {
-    const sessions = parseSchedule(course?.time || "");
+    const sessions = courseSessions(course);
     if (!sessions.length) {
       return normalize(course?.time || course?.sections || "");
     }
@@ -128,7 +178,7 @@
   }
 
   function courseScheduleSignature(course) {
-    return scheduleKey(parseSchedule(course?.time || ""));
+    return scheduleKey(courseSessions(course));
   }
 
   function matchesCategory(course, filterKey) {
@@ -147,9 +197,6 @@
     if (filterKey === "public-required") {
       return /公共必修课?/.test(category) || (/公共/.test(category) && isRequired) || /公共必修课/.test(rawText);
     }
-    if (filterKey === "public-elective" && /校公选/.test(`${category}${rawText}`)) {
-      return true;
-    }
     if (filterKey === "professional-elective") {
       return /专业选修课?/.test(category) || (/专业/.test(category) && isElective) || /专业选修课/.test(rawText);
     }
@@ -167,32 +214,34 @@
 
   function prepareCourseGroups(courses) {
     const grouped = new Map();
-    const namesWithInvalidTimes = new Set();
-    const namesWithValidTimes = new Set();
+    const namesWithInvalidTimes = new Map();
     for (const original of courses || []) {
       const courseName = normalize(original?.courseName || "");
       if (!courseName) {
         continue;
       }
-      const sessions = parseSchedule(original.time || "");
+      const key = courseName.toLocaleLowerCase("zh-CN");
+      const sessions = courseSessions(original).sort(compareSessions);
       if (!sessions.length) {
-        namesWithInvalidTimes.add(courseName);
+        namesWithInvalidTimes.set(key, courseName);
         continue;
       }
-      namesWithValidTimes.add(courseName);
-      const key = courseName.toLocaleLowerCase("zh-CN");
       if (!grouped.has(key)) {
         grouped.set(key, { courseName, options: new Map() });
       }
       const group = grouped.get(key);
       const signature = scheduleKey(sessions);
-      const option = group.options.get(signature);
+      // Separate numbered sections even if teachers share the same time slot.
+      const optionKey = JSON.stringify([
+        signature, normalize(original.courseNumber), normalize(original.courseTotalNumber), normalize(original.classNumber)
+      ]);
+      const option = group.options.get(optionKey);
       if (option) {
         option.course.teacher = mergeText(option.course.teacher, original.teacher);
         option.course.source = mergeText(option.course.source, original.source);
         option.course.rawText = mergeRawText(option.course.rawText, original.rawText);
       } else {
-        group.options.set(signature, {
+        group.options.set(optionKey, {
           course: { ...original, courseName },
           sessions,
           signature
@@ -205,26 +254,51 @@
         .map((group) => ({ courseName: group.courseName, options: [...group.options.values()] }))
         .filter((group) => group.options.length)
         .sort((a, b) => a.options.length - b.options.length || a.courseName.localeCompare(b.courseName, "zh-CN")),
-      skipped: [...namesWithInvalidTimes].filter((name) => !namesWithValidTimes.has(name))
+      skipped: [...namesWithInvalidTimes].filter(([key]) => !grouped.has(key)).map(([, name]) => name)
     };
+  }
+
+  // Class numbers matter to the user but not to conflicts or scores. Search
+  // each equivalent slot once so a large class cannot fill the entire beam.
+  function groupEquivalentOptions(group) {
+    const slots = new Map();
+    for (const option of group.options) {
+      const key = `${option.signature}:${parseCredits(option.course.credits)}`;
+      if (!slots.has(key)) slots.set(key, { ...option, classes: [] });
+      slots.get(key).classes.push(option.course);
+    }
+    return { ...group, options: [...slots.values()] };
+  }
+
+  function* classCombinations(options, index = 0) {
+    if (index === options.length) {
+      yield [];
+      return;
+    }
+    for (const course of options[index].classes) {
+      for (const rest of classCombinations(options, index + 1)) {
+        yield [course, ...rest];
+      }
+    }
   }
 
   function generatePlans(courses, strategy = "compact", maxPlans = 8, constraints = {}) {
     const prepared = prepareCourseGroups(courses);
+    const totalGroups = prepared.groups.length + prepared.skipped.length;
     if (!prepared.groups.length) {
-      return { plans: [], skipped: prepared.skipped, groupCount: 0 };
+      return { plans: [], skipped: prepared.skipped, groupCount: totalGroups, constraints };
     }
 
-    let states = [{ selected: [], skippedCourseNames: [], occupancy: new Map(), signature: "", metrics: null }];
-    for (const group of prepared.groups) {
+    const groups = prepared.groups.map(groupEquivalentOptions).sort((a, b) => a.options.length - b.options.length);
+    let states = [{ selected: [], skippedCourseNames: [], occupancy: new Map(), metrics: null }];
+    for (const group of groups) {
       const next = [];
       for (const state of states) {
         next.push({
           selected: state.selected,
           skippedCourseNames: [...state.skippedCourseNames, group.courseName],
           occupancy: state.occupancy,
-          signature: "",
-          metrics: null
+          metrics: state.metrics
         });
         for (const option of group.options) {
           if (!isOptionAllowed(state, option, constraints) || hasConflict(state.occupancy, option.sessions)) {
@@ -233,36 +307,41 @@
           next.push(addOption(state, option));
         }
       }
-      states = pruneStates(next, strategy, MAX_BEAM_WIDTH, constraints);
+      states = pruneStates(next, strategy, constraints);
     }
 
-    const finalStates = pruneStates(states, strategy, Math.max(1, maxPlans), constraints, true);
-    const availableCredits = prepared.groups.reduce((sum, group) => {
+    const availableCredits = groups.reduce((sum, group) => {
       const credits = group.options.map((option) => parseCredits(option.course.credits)).filter(Number.isFinite);
       return sum + (credits.length ? Math.max(...credits) : 0);
     }, 0);
-    const plans = finalStates.map((state, index) => {
+    const candidates = states.filter((state) => meetsFinalConstraints(state, constraints)).map((state) => {
       const metrics = measureState(state);
-      const totalGroups = prepared.groups.length + prepared.skipped.length;
       const score = scorePlan(metrics, totalGroups, availableCredits);
       return {
-        id: index + 1,
-        courses: state.selected.map((item) => item.course).sort(compareCoursesBySchedule),
+        options: state.selected,
+        names: state.selected.map((item) => item.course.courseName).join("|"),
         skippedCourses: [...new Set([...prepared.skipped, ...state.skippedCourseNames])],
-        metrics: { ...metrics, totalGroups, score },
-        label: buildPlanLabel(index + 1, metrics, strategy, score)
+        metrics: { ...metrics, totalGroups, score }
       };
     });
-    plans.sort((left, right) => comparePlans(left, right, strategy));
-    plans.forEach((plan, index) => {
-      plan.id = index + 1;
-      plan.label = buildPlanLabel(index + 1, plan.metrics, strategy, plan.metrics.score);
-    });
+    // Rank before truncating, so asking for one plan returns the top result.
+    candidates.sort((left, right) => comparePlans(left, right, strategy));
+    const plans = [];
+    const limit = Math.max(1, Math.floor(maxPlans) || 1);
+    for (const { options, metrics, skippedCourses } of candidates) {
+      const sorted = [...options].sort((a, b) => compareSessions(a.sessions[0], b.sessions[0]));
+      for (const courses of classCombinations(sorted)) {
+        const id = plans.length + 1;
+        plans.push({ id, courses, skippedCourses, metrics, label: buildPlanLabel(id, metrics, strategy, metrics.score) });
+        if (plans.length === limit) break;
+      }
+      if (plans.length === limit) break;
+    }
 
     return {
       plans,
       skipped: prepared.skipped,
-      groupCount: prepared.groups.length + prepared.skipped.length,
+      groupCount: totalGroups,
       constraints
     };
   }
@@ -318,56 +397,36 @@
     }
     return {
       selected: [...state.selected, option],
-      skippedCourseNames: [...state.skippedCourseNames],
+      skippedCourseNames: state.skippedCourseNames,
       occupancy,
-      signature: "",
       metrics: null
     };
   }
 
-  function pruneStates(states, strategy, limit, constraints = {}, finalOnly = false) {
-    const bySchedule = new Map();
-    for (const state of states) {
-      const signature = `${occupancyKey(state.occupancy)}||${state.selected.map((item) => item.course.courseName).sort().join("|")}`;
-      state.signature = signature;
-      if (!bySchedule.has(signature)) {
-        bySchedule.set(signature, state);
-      }
-    }
-    const candidates = [...bySchedule.values()]
-      .filter((state) => !finalOnly || meetsFinalConstraints(state, constraints));
-    return candidates
+  function pruneStates(states, strategy, constraints) {
+    // Options are already deduplicated within each group. Two choices can
+    // occupy identical slots while assigning them to different classes.
+    if (states.length <= MAX_BEAM_WIDTH) return states;
+    return states
       .map((state) => ({
         state,
-        signature: state.signature,
+        meetsRequirements: meetsFinalConstraints(state, constraints),
         score: scoreTuple(measureState(state), strategy)
       }))
       .sort(compareScoredStates)
-      .slice(0, limit)
+      .slice(0, MAX_BEAM_WIDTH)
       .map((item) => item.state);
   }
 
   function meetsFinalConstraints(state, constraints) {
-    const sessions = state.selected.flatMap((option) => option.sessions || []);
-    const hasEarly = sessions.some((session) => session.start <= 2);
-    const hasEvening = sessions.some((session) => session.end >= 11);
-    if (constraints.earlyPolicy === "require" && !hasEarly) {
-      return false;
-    }
-    if (constraints.eveningPolicy === "require" && !hasEvening) {
-      return false;
-    }
-    return true;
-  }
-
-  function occupancyKey(occupancy) {
-    return [...occupancy.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, weeks]) => `${key}:${weeks >>> 0}`)
-      .join("|");
+    if (!state.selected.length) return false;
+    const metrics = measureState(state);
+    return (constraints.earlyPolicy !== "require" || metrics.earlySessions > 0)
+      && (constraints.eveningPolicy !== "require" || metrics.eveningSessions > 0);
   }
 
   function compareScoredStates(a, b) {
+    if (a.meetsRequirements !== b.meetsRequirements) return a.meetsRequirements ? -1 : 1;
     const left = a.score;
     const right = b.score;
     for (let index = 0; index < left.length; index += 1) {
@@ -375,7 +434,7 @@
         return left[index] - right[index];
       }
     }
-    return a.signature.localeCompare(b.signature);
+    return 0;
   }
 
   function comparePlans(left, right, strategy) {
@@ -388,7 +447,7 @@
       }
     }
     return Number(right.metrics.score?.total || 0) - Number(left.metrics.score?.total || 0)
-      || left.courses.map((course) => course.courseName).join("|").localeCompare(right.courses.map((course) => course.courseName).join("|"), "zh-CN");
+      || left.names.localeCompare(right.names, "zh-CN");
   }
 
   function scoreTuple(metrics, strategy) {
@@ -488,7 +547,7 @@
     const selectedCredits = state.selected.reduce((sum, option) => sum + parseCredits(option.course.credits), 0);
     state.metrics = {
       selectedCount: state.selected.length,
-      classDays: weekdayDays.length,
+      classDays: daySections.size,
       freeWeekdays: 5 - weekdayDays.length,
       freeWeekdayNames: [...free].sort((a, b) => a - b).map((day) => DAY_LABELS[day]),
       mondayAndFridayFree: free.has(1) && free.has(5),
@@ -516,7 +575,7 @@
 
   function buildPlanLabel(index, metrics, strategy, score = null) {
     const early = strategy === "no-early" ? `，早课 ${metrics.earlySessions}` : "";
-    const suffix = strategy === "max-courses" ? " · 不设排课限制" : ` · ${metrics.classDays} 天上课${early}`;
+    const suffix = ` · ${metrics.classDays} 天上课${early}`;
     const freeDays = metrics.freeWeekdayNames?.length ? metrics.freeWeekdayNames.join("、") : "无工作日";
     const scoreText = score ? ` · 综合 ${score.total} 分` : "";
     return `方案 ${index} · 选 ${metrics.selectedCount} 门 · 无课：${freeDays}${suffix}${scoreText}`;
@@ -524,12 +583,6 @@
 
   function compareSessions(a, b) {
     return a.day - b.day || a.start - b.start || a.end - b.end || (a.weekMask >>> 0) - (b.weekMask >>> 0);
-  }
-
-  function compareCoursesBySchedule(a, b) {
-    const aSession = parseSchedule(a.time)[0] || { day: 99, start: 99 };
-    const bSession = parseSchedule(b.time)[0] || { day: 99, start: 99 };
-    return aSession.day - bSession.day || aSession.start - bSession.start || a.courseName.localeCompare(b.courseName, "zh-CN");
   }
 
   function mergeText(left, right) {
@@ -552,7 +605,8 @@
     matchesCategory,
     parseSchedule,
     prepareCourseGroups,
-    scorePlan
+    scorePlan,
+    weekMaskLabel
   };
 
   globalThis.CourseScheduler = api;

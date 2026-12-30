@@ -38,6 +38,63 @@ test("applies pending week ranges to the following day and sections", () => {
   assert.equal((sessions[0].weekMask & (1 << 12)) !== 0, true);
 });
 
+test("parses SZU class cards, including flattened lines and alternating rooms", () => {
+  const meetings = [
+    "· 1-17周 星期二 1-2节 教学楼A1-202",
+    "· 2-16周(双) 星期四 3-4节 教学楼A1-202",
+    "· 1-17周(单) 星期四 3-4节 实验楼301"
+  ];
+  for (const separator of ["\n", "；", " "]) {
+    const sessions = scheduler.parseSchedule(meetings.join(separator));
+    assert.deepEqual(sessions.map(({ day, start, end, weekMask }) => [day, start, end, scheduler.weekMaskLabel(weekMask)]), [
+      [2, 1, 2, "1-17周"],
+      [4, 3, 4, "2-16周（双）"],
+      [4, 3, 4, "1-17周（单）"]
+    ]);
+  }
+});
+
+test("associates each weekday with its own sections and trailing weeks", () => {
+  assert.deepEqual(scheduler.parseSchedule("星期五 1-2节（1-8周），星期一 5-6节（9-16周）"), [
+    { day: 5, start: 1, end: 2, weekMask: 0xff },
+    { day: 1, start: 5, end: 6, weekMask: 0xff00 }
+  ]);
+  const plans = scheduler.generatePlans([
+    course("A", "1-17周 星期五 1-2节，星期一 5-6节"),
+    course("B", "1-17周 星期五 1-2节")
+  ]).plans;
+  assert.ok(plans.length > 0);
+  assert.ok(plans.every((plan) => plan.courses.length === 1));
+});
+
+test("supports separate week and section columns without mistaking hours for sections", () => {
+  const item = { ...course("A", "星期七"), weeks: "1-8,10-12", sections: "第１３、１４、１５节" };
+  const [session] = scheduler.parseSchedule(item.time, item.weeks, item.sections);
+  assert.deepEqual(session, { day: 7, start: 13, end: 15, weekMask: 0xeff });
+  assert.equal(scheduler.weekMaskLabel(session.weekMask), "1-8周、10-12周");
+  assert.equal(scheduler.compactTime(item), "周日 13-15节");
+  assert.equal(scheduler.courseScheduleSignature(item), scheduler.courseScheduleSignature(course("B", "1-8、10-12周 星期日 第13～15节")));
+  assert.deepEqual(scheduler.parseSchedule("星期七", "1-17周", "16学时"), []);
+  assert.deepEqual(scheduler.parseSchedule("1-17周；星期二\n第3-4节"), scheduler.parseSchedule("1-17周 星期二 3-4节"));
+  const plan = scheduler.generatePlans([item, course("B", "9周 周日 13-15节")]).plans[0];
+  assert.equal(plan.courses.length, 2);
+  assert.equal(plan.metrics.classDays, 1);
+  assert.equal(plan.metrics.freeWeekdays, 5);
+});
+
+test("allows complementary weeks and rejects an overlapping week in the same slot", () => {
+  const odd = course("A", "1-17单周 星期三 第1、2、5、6节");
+  const even = course("B", "1-17周（双周） 星期三 5-6节");
+  const clash = course("C", "第15周 星期三 5-6节");
+  assert.equal(scheduler.compactTime(odd), "周三 1-2节；周三 5-6节");
+  assert.equal(scheduler.generatePlans([odd, even]).plans[0].courses.length, 2);
+  assert.equal(scheduler.generatePlans([odd, clash]).plans[0].courses.length, 1);
+  assert.equal(scheduler.generatePlans([course("D", "单周 周二 1-2节"), course("E", "双周 周二 1-2节")]).plans[0].courses.length, 2);
+  assert.equal(scheduler.weekMaskLabel(scheduler.parseSchedule("周二 3-4节")[0].weekMask), "每周");
+  assert.deepEqual(scheduler.parseSchedule("第0周 星期一 1-2节"), []);
+  assert.deepEqual(scheduler.parseSchedule("第1周（双） 星期一 1-2节"), []);
+});
+
 test("merges teachers when the same course has the same schedule", () => {
   const prepared = scheduler.prepareCourseGroups([
     course("A", time(ZH.tue, "3-4"), "Teacher 1"),
@@ -46,6 +103,33 @@ test("merges teachers when the same course has the same schedule", () => {
   assert.equal(prepared.groups.length, 1);
   assert.equal(prepared.groups[0].options.length, 1);
   assert.equal(prepared.groups[0].options[0].course.teacher, "Teacher 1\u3001Teacher 2");
+});
+
+test("keeps distinct numbered classes separate even when their time slots match", () => {
+  const first = { ...course("A", time(ZH.tue, "3-4"), "甲"), courseNumber: "1001", courseTotalNumber: "123", classNumber: "01" };
+  const second = { ...first, classNumber: "02", teacher: "乙" };
+  const { plans } = scheduler.generatePlans([first, second, first]);
+  assert.deepEqual(plans.map((plan) => plan.courses.map((c) => [c.classNumber, c.teacher])), [
+    [["01", "甲"]], [["02", "乙"]]
+  ]);
+  assert.equal(scheduler.prepareCourseGroups([first, { ...first, courseNumber: "1002" }]).groups[0].options.length, 2);
+});
+
+test("many equivalent classes cannot crowd out the only full timetable", () => {
+  const courses = ["一", "二", "三", "四", "五"].flatMap((day, i) =>
+    Array.from({ length: i ? 6 : 4 }, (_, j) => ({
+      ...course(day, "星期" + day + " 3-4节"), classNumber: String(j + 1)
+    }))
+  );
+  courses.push({ ...course("一", "星期一 5-6节"), classNumber: "05" });
+  for (let n = 1; n <= 11; n += 1) {
+    courses.push({ ...course("额外", "星期一 3-4节"), classNumber: String(n) });
+  }
+  const { plans } = scheduler.generatePlans(courses, "max-courses", 8);
+  assert.equal(plans.length, 8);
+  assert.ok(plans.every((plan) => plan.courses.length === 6));
+  assert.ok(plans.every((plan) => plan.courses.find((c) => c.courseName === "一").classNumber === "05"));
+  assert.equal(new Set(plans.map((plan) => plan.courses.map((c) => c.classNumber).join("/"))).size, 8);
 });
 
 test("matches the four removable course categories", () => {
@@ -100,6 +184,24 @@ test("orders otherwise equal plans by comprehensive score", () => {
   assert.ok(result.plans[0].metrics.score.total >= result.plans[1].metrics.score.total);
   assert.equal(result.plans[0].id, 1);
   assert.match(result.plans[0].label, /^方案 1 /);
+});
+
+test("ranks equal-count plans before limiting the number of results", () => {
+  const courses = [course("A", "周一 1-2节"), course("A", "周一 3-4节")];
+  const best = scheduler.generatePlans(courses, "max-courses", 1).plans[0];
+  assert.equal(best.courses[0].time, "周一 3-4节");
+  assert.deepEqual(best, scheduler.generatePlans(courses, "max-courses", 8).plans[0]);
+});
+
+test("never reports an empty schedule as a successful plan", () => {
+  const early = course("A", "周一 1-2节");
+  assert.deepEqual(scheduler.generatePlans([early], "compact", 8, { earlyPolicy: "forbid" }).plans, []);
+  assert.deepEqual(scheduler.generatePlans([early], "compact", 8, { eveningPolicy: "require" }).plans, []);
+  assert.equal(scheduler.generatePlans([early]).plans.length, 1);
+  const invalid = scheduler.generatePlans([course("A", "待定")]);
+  assert.equal(invalid.groupCount, 1);
+  assert.deepEqual(invalid.skipped, ["A"]);
+  assert.deepEqual(scheduler.generatePlans([course("a", "待定"), early]).skipped, []);
 });
 
 test("advanced constraints limit days and evening periods", () => {
