@@ -9,15 +9,23 @@
     const version = chrome.runtime.getManifest().version;
     const path = location.pathname;
     let generation = 0, timer = null, watch = null, busy = false, closed = false;
+    let choice = null, opening = false;
     let rows = [], notice = "点「核对本栏目」跨页查找，或点「定位」找一个班。切换栏目后请重新核对。";
     const panel = EnrollmentPanel.mount({ courses, label, onAction });
 
     function render() {
-      if (!closed && panel.connected()) panel.render({ rows, notice, busy, watch });
+      if (!closed && panel.connected()) panel.render({ rows, notice, busy, watch, choice: choice?.view || null });
+    }
+
+    function releaseChoice() {
+      choice?.observer.disconnect();
+      choice = null;
+      opening = false;
     }
 
     function cancel(message) {
       generation++;
+      releaseChoice();
       clearTimeout(timer);
       timer = null;
       watch = null;
@@ -36,16 +44,27 @@
     }
 
     function manualAction(event) {
+      if (event.target?.id === "szu-enrollment-panel") return;
+      // The user can also finish either action in the official card.
+      // Release the corresponding review before the site's handlers run.
+      if (choice && choice.form.contains(event.target)) {
+        const action = event.target.closest("button");
+        if (action && (action === choice.confirm || action === choice.cancel)) {
+          const { index } = choice;
+          finishChoice(index, action === choice.confirm);
+          return;
+        }
+      }
       // A manual change on the site may change the selection, category or
       // account. Never compete with a manual action or resume silently.
-      if (watch && event.isTrusted && event.target?.id !== "szu-enrollment-panel") {
-        cancel("检测到网页操作，监测已停止。");
+      if ((watch || opening) && event.isTrusted) {
+        cancel("检测到网页操作，已停止自动操作，请核对官网。");
         render();
       }
     }
 
     function visibility() {
-      if (document.hidden && (busy || watch)) {
+      if (document.hidden && (busy || watch || choice)) {
         cancel("选课页已转入后台，任务已停止。");
         render();
       }
@@ -62,10 +81,18 @@
         ".geetest_panel,.geetest_panel_box,[class*='captcha' i],iframe[src*='captcha' i]"
       );
       if ([...overlays].some(isVisible)) throw new Error("请先在官网处理弹窗或验证，任务已停止。");
+      if (!choice && !opening && openForms().length) {
+        throw new Error("官网已打开志愿框，请先在原卡片上完成或取消，再重新定位。");
+      }
       const warnings = document.querySelectorAll("[role=alert],.layui-layer-content,.el-message,.toast,.alert,.error");
       if ([...warnings].some(el => isVisible(el) && /操作频繁|稍后再试|访问受限|登录过期|重新登录|验证码|系统繁忙|请求过多/.test(el.textContent))) {
         throw new Error("官网提示限制或需要验证，任务已停止。");
       }
+    }
+
+    function openForms() {
+      return [...document.querySelectorAll(".cv-course-card > .cv-operate")].filter(el =>
+        isVisible(el) && !el.closest("[hidden],[aria-hidden=true]") && /请选择志愿/.test(actionText(el)));
     }
 
     // Associate cards with their own course row, never an adjacent row or
@@ -109,7 +136,7 @@
         return { state: "blocked", text: "同一课程其他班已有志愿，请在官网核对", node: match.node };
       }
       return {
-        ...match, actionLabel: actionText(match.button),
+        ...match, actionLabel: match.actionLabel ?? actionText(match.button),
         canWatch: match.state === "full" || match.state === "ready"
       };
     }
@@ -211,9 +238,145 @@
       }
     }
 
-    // Never click a remembered button. Read the live action and verify the
-    // planned section again immediately before the one permitted attempt.
-    function select(index, run, automatic) {
+    // On this site the second step hides the teacher and timetable. Bind
+    // the review to the original card, its parent and the exact controls.
+    function verifyChoice(target) {
+      check(target.run);
+      const { node, row, index } = target;
+      const course = courses[index];
+      const group = groups().find(g => g.row === row);
+      const active = EnrollmentMatch.preference(node, isVisible);
+      if (!node.isConnected || node.closest(".cv-row") !== row || !group
+        || id(group.course.courseNumber) !== id(course.courseNumber)
+        || id(group.course.courseName) !== id(course.courseName)
+        || id(group.course.courseTotalNumber) !== target.total
+        || site.pageSignature() !== target.page || openForms().length !== 1
+        || !active || active.form !== target.form || active.selector !== target.selector
+        || attempted.has(id(course.courseNumber))) {
+        throw new Error("班级或志愿框已变化，请在官网核对。");
+      }
+      const info = node.querySelector(".cv-info");
+      if (info) {
+        const [parsed] = site.extractSzuTeachingClassCards(node, group.course);
+        if (info !== target.info || !parsed || id(parsed.classNumber) !== id(course.classNumber)
+          || !EnrollmentMatch.sameClass(course, parsed)) {
+          throw new Error("教学班资料已变化，请在官网核对。");
+        }
+      }
+      if (entries().some(other => other.node !== node && id(other.course.courseNumber) === id(course.courseNumber)
+        && (id(other.course.classNumber) === id(course.classNumber)
+          || EnrollmentMatch.inspect(other.course, [other], isVisible).state === "selected"))) {
+        throw new Error("同一课程已有其他志愿或重复班号，请在官网核对。");
+      }
+      return active;
+    }
+
+    function refreshChoice() {
+      if (!choice) return;
+      try {
+        const live = verifyChoice(choice);
+        const canConfirm = Boolean(live.confirm && live.confirm === choice.confirm);
+        const canCancel = Boolean(live.cancel && live.cancel === choice.cancel);
+        choice.view = {
+          index: choice.index, rank: live.rank, canConfirm, canCancel,
+          reason: canConfirm ? "" : "志愿或按钮状态无法确认，请在官网处理。"
+        };
+        notice = "请核对官网志愿顺序。打开志愿框不会提交。";
+      } catch (error) {
+        cancel(error.message);
+        rows = readAll();
+      }
+      render();
+    }
+
+    function finishChoice(index, submitting) {
+      const code = id(courses[index].courseNumber);
+      if (submitting) attempted.add(code);
+      releaseChoice();
+      const run = ++generation;
+      notice = submitting ? "已点「选择」，请核对官网结果。" : "已点「取消」，可重新选择教学班。";
+      rows[index] = { state: "pending", text: notice };
+      render();
+      // Native clicks are captured before the website's click handler.
+      // Read back after it runs, never equate a click with registration.
+      queueMicrotask(() => {
+        if (closed || generation !== run) return;
+        rows = readAll();
+        render();
+      });
+    }
+
+    function completeChoice(index, submitting, rank) {
+      if (!choice || choice.index !== index) return;
+      const live = verifyChoice(choice);
+      const button = submitting ? live.confirm : live.cancel;
+      if (!button || button !== (submitting ? choice.confirm : choice.cancel)
+        || (submitting && (!rank || rank !== choice.view.rank || live.rank !== rank))) {
+        refreshChoice();
+        return;
+      }
+      finishChoice(index, submitting);
+      button.click();
+    }
+
+    async function openChoice(live, index, run, autoRank) {
+      const node = live.node;
+      const row = node.closest(".cv-row");
+      const direct = live.button !== node;
+      const code = id(courses[index].courseNumber);
+      const target = {
+        index, node, row, run, info: node.querySelector(".cv-info"),
+        page: site.pageSignature(), total: id(site.parseStructuredCourseRow(row).courseTotalNumber)
+      };
+      if (!target.page) throw new Error("无法核对当前课程列表，请重新定位。");
+      opening = busy = true;
+      notice = direct ? "已点击一次，请在官网确认并核对结果。" : "正在打开该教学班的志愿框…";
+      if (direct) {
+        // A literal enrolment button may submit immediately, or may open
+        // the same inline choice. Keep it locked unless we see the latter.
+        attempted.add(code);
+        rows[index] = { state: "pending", text: "已点官网入口，请核对结果" };
+        panel.minimize();
+      }
+      render();
+      try {
+        highlight(node);
+        live.button.click();
+        // Wait for the site's transition, never click the card twice.
+        for (let retry = 0; retry < 12; retry++) {
+          await sleep(150);
+          check(run);
+          const active = EnrollmentMatch.preference(node, isVisible);
+          if (!active) {
+            if (direct && (!node.isConnected || retry >= 4)) return;
+            continue;
+          }
+          if (autoRank && active.rank === autoRank) {
+            // The initial text may just be the site's default while it
+            // resolves the available ranks. Recheck before acting on it.
+            await sleep(350);
+            check(run);
+          }
+          const observer = new MutationObserver(refreshChoice);
+          if (direct) attempted.delete(code);
+          choice = { ...target, ...active, observer };
+          observer.observe(row, { childList: true, attributes: true, characterData: true, subtree: true });
+          opening = busy = false;
+          refreshChoice();
+          if (choice && autoRank === "第一志愿" && active.rank === autoRank && choice.view.canConfirm) {
+            completeChoice(index, true, autoRank);
+          }
+          if (choice) panel.avoid?.(choice.form);
+          return;
+        }
+        throw new Error("未找到这个班的志愿框，请在官网核对。不会自动重试。");
+      } finally {
+        if (generation === run) opening = busy = false;
+      }
+    }
+
+    // Recheck the live action immediately before the one permitted attempt.
+    async function select(index, run, automatic, autoRank) {
       check(run);
       const expected = rows[index];
       const live = read(courses[index], entries());
@@ -222,9 +385,15 @@
         || expected.actionLabel !== live.actionLabel || !live.button?.isConnected) {
         throw new Error("班级或选课状态已变化，未点击，请重新核对。");
       }
-      if (automatic && (!(live.seats > 0) || !/^(选课|选择该班|选择该教学班)$/.test(live.actionLabel))) {
+      if (automatic && (!(live.seats > 0) || (live.kind !== "card" && !/^(选课|选择该班|选择该教学班)$/.test(live.actionLabel)))) {
         throw new Error("未确认有可选余位或需选择志愿，仅提醒，请本人核对。");
       }
+      if (live.kind === "card") return openChoice(live, index, run, automatic ? autoRank : null);
+      if (automatic && autoRank) {
+        panel.expand?.();
+        throw new Error("该入口没有可核对的志愿顺序，请手动确认。");
+      }
+      if (live.node.matches(".cv-course-card")) return openChoice(live, index, run, null);
       attempted.add(id(courses[index].courseNumber));
       rows[index] = { state: "pending", text: "已点官网入口，请核对结果" };
       notice = "已点击一次，请在官网确认并核对结果。";
@@ -242,7 +411,7 @@
       if (!watch || generation !== run) return;
       try {
         check(run);
-        const { index, auto, page } = watch;
+        const { index, auto, page, rank } = watch;
         const course = courses[index];
         if (site.pageSignature() !== page) throw new Error("课程列表已切换，监测已停止。");
         const matches = groups().filter(group => id(group.course.courseNumber) === id(course.courseNumber)
@@ -262,8 +431,9 @@
           timer = null;
           notice = live.seats > 0 ? `${course.courseName} 有余位，请立即核对。` : "满员标记已变化，余量未知，请手动核对。";
           highlight(live.node);
-          if (auto && live.seats > 0 && !live.actionLabel.includes("志愿")) select(index, run, true);
-          else panel.expand?.();
+          if (auto && live.seats > 0 && (live.kind === "card" || !live.actionLabel.includes("志愿"))) {
+            await select(index, run, true, rank);
+          } else panel.expand?.();
         } else if (!live.canWatch || !watch.remaining) {
           cancel(live.text + "，监测已结束。");
         } else {
@@ -285,11 +455,22 @@
         return render();
       }
       if (closed || busy || watch || (type !== "scan" && !courses[index])) return;
+      if (choice) {
+        try {
+          if (type === "submitChoice" || type === "cancelChoice") completeChoice(index, type === "submitChoice", options.rank);
+        } catch (error) {
+          cancel(error.message);
+          rows = readAll();
+          render();
+        }
+        return;
+      }
+      if (type === "submitChoice" || type === "cancelChoice") return;
       const run = ++generation;
       try {
         check(run);
         if (type === "select") {
-          select(index, run, false);
+          await select(index, run, false);
         } else if (type === "watch") {
           const previous = rows[index];
           const live = read(courses[index], entries());
@@ -300,7 +481,8 @@
           const page = site.pageSignature();
           if (!page) throw new Error("未识别到课程列表，请重新打开选课页。");
           const interval = [30, 45, 60].includes(options.interval) ? options.interval : 60;
-          watch = { index, page, interval, remaining: 10, auto: options.auto === true, wasFull: live.state === "full" };
+          const rank = options.auto === true && options.rank === "第一志愿" ? options.rank : null;
+          watch = { index, page, interval, remaining: 10, auto: options.auto === true, rank, wasFull: live.state === "full" };
           notice = "请保持此页在前台。只检查官网当前显示的余量，不会反复提交。";
           schedule(run);
         } else if (type === "scan" || type === "locate") {
@@ -323,6 +505,7 @@
     document.addEventListener("click", manualAction, true);
     window.addEventListener("pagehide", close, { once: true });
     rows = readAll();
+    if (openForms().length) notice = "官网已有志愿框，请先在原卡片上完成或取消，再重新定位。";
     render();
     return { close };
   }

@@ -47,6 +47,51 @@ test("requires a numbered, scheduled class with a known teacher; manual blocks a
   }
 });
 
+const info = '<div class="cv-info"><h5><span class="cv-info-title">[01]示例教师</span></h5>' +
+  '<div title="时间">1-17单周 周二 3-4节；2-16双周 周四 7-8节</div></div>';
+const choice = '<div>请选择志愿<select><option>第一志愿</option></select><button>选择</button><button>取消</button></div>';
+
+test("a numbered teaching card can open preferences without a visible enrollment button", t => {
+  const add = page(t);
+  const entry = add(info + '<a href="#">课程详情</a><span>容量 20 志愿人数 12 第一志愿人数 8</span>' +
+    '<div hidden>' + choice + '</div>');
+  const result = check([entry], "ready");
+  assert.equal(result.kind, "card");
+  assert.equal(result.button, entry.node);
+  assert.equal(result.actionLabel, "打开志愿框");
+  assert.equal(result.seats, undefined);
+  entry.node.insertAdjacentHTML("beforeend", "<span>余量 1</span>");
+  assert.equal(check([entry], "ready").seats, 1);
+  entry.node.insertAdjacentHTML("beforeend", "<button>选课</button>");
+  assert.equal(check([entry], "ready").button, entry.node.lastElementChild);
+  entry.node.querySelector("[hidden]").hidden = false;
+  check([entry], "blocked");
+});
+
+test("a card cannot become a fallback action for ambiguous, hidden, changed or second-step controls", t => {
+  const add = page(t);
+  for (const markup of [
+    info + info, info.replace("[01]", "[02]"), info.replace("示例教师", "他人"),
+    info.replace('class="cv-info-title"', 'class="cv-info-title" hidden'),
+    info + "<div>第一志愿</div>", info + "<button>选择</button>", info + "<span>选择</span>",
+    info + "<select><option>第一志愿</option></select>", info + "<button>其他操作</button>",
+    info + "<button>取消</button>", info + "<div>换班</div>"
+  ]) check([add(markup)], "unknown");
+  check([add(info, {}, "cv-row")], "unknown");
+  check([add(info + choice)], "blocked");
+  check([add(info + "<span>时间冲突</span>")], "blocked");
+  check([add(info + "<span>已满</span>")], "full");
+  check([add(info + "<span>已加入志愿</span>")], "selected");
+  check([add(info + "<span>退选</span>")], "selected");
+  check([add(info, {}, "cv-course-card selected")], "selected");
+  for (const [key, value] of [["onclick", "withdraw()"], ["data-action", "退课"],
+    ["aria-disabled", "true"], ["style", "pointer-events:none"]]) {
+    const item = add(info);
+    item.node.setAttribute(key, value);
+    check([item], "blocked");
+  }
+});
+
 test("matches only one live numbered class and rejects changed details even if another row looks identical", t => {
   const add = page(t);
   const action = "<button>选课</button>";

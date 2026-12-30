@@ -120,3 +120,123 @@ test("one-class watch defaults to alerts, preserves deliberate opt-in, and remai
   action("close").click();
   assert.deepEqual(calls.slice(-2), [["stop"], ["close"]]);
 });
+
+test("card review opens the preference picker without committing any rank", t => {
+  const { action, rows, calls, get, render } = setup(t, { userClick: true });
+  Object.assign(rows[2], { kind: "card", actionLabel: "打开志愿框" });
+  render();
+  assert.equal(action("select", 2).textContent, "选志愿");
+  action("select", 2).click();
+  assert.match(get(".review").textContent, /第 1 步/);
+  assert.equal(action("confirm").textContent, "打开志愿框");
+  assert.equal(get(".review select"), null);
+  assert.equal(action("submitChoice"), null);
+  action("confirm").click();
+  assert.deepEqual(calls, [["select", 2, undefined]]);
+});
+
+test("rank confirmation tracks the open card and ignores detached, minimized and duplicate clicks", t => {
+  const { panel, action, calls, get, render } = setup(t, { userClick: true });
+  const choice = { index: 2, rank: "第一志愿", canConfirm: true, canCancel: true };
+  panel.minimize();
+  render({ choice });
+  assert.equal(get(".review").hidden, false);
+  assert.ok(get("ol").hidden && get(".bar").hidden && action("scan").disabled);
+  for (const detail of ["第 2 步", "实验2", "[02]", "王老师", "星期二 3-4节", "10010002", "第一志愿", "下拉菜单"]) {
+    assert.ok(get(".review").textContent.includes(detail), detail);
+  }
+  assert.equal(get(".review img"), null);
+  const oldSubmit = action("submitChoice");
+  const oldCancel = action("cancelChoice");
+  assert.equal(oldSubmit.textContent, "提交第一志愿");
+  choice.rank = "第二志愿";
+  oldSubmit.click();
+  render({ choice });
+  oldSubmit.click();
+  oldCancel.click();
+  assert.equal(action("submitChoice").textContent, "提交第二志愿");
+  panel.minimize();
+  render({ choice });
+  assert.ok(get(".review").hidden);
+  action("submitChoice").click();
+  panel.expand();
+  assert.deepEqual(calls, []);
+  action("submitChoice").click();
+  action("submitChoice").click();
+  action("cancelChoice").click();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["submitChoice", 2, { rank: "第二志愿" }]]);
+  render();
+  assert.equal(action("submitChoice"), null);
+  assert.equal(get("ol").hidden, false);
+});
+
+test("cancellation is independent from submission, and missing or blocked ranks are never submitted", t => {
+  const { action, calls, get, render } = setup(t, { userClick: true });
+  const choice = { index: 2, rank: "第三志愿", canConfirm: true, canCancel: false };
+  render({ choice });
+  assert.equal(action("submitChoice").disabled, false);
+  assert.equal(action("cancelChoice").disabled, true);
+  render({ choice: { ...choice, rank: "请选择志愿" } });
+  assert.equal(action("submitChoice").disabled, true);
+  render({ choice: { ...choice, canConfirm: false, canCancel: true, reason: "官网状态变化" } });
+  assert.match(get(".warning").textContent, /官网状态变化/);
+  action("submitChoice").click();
+  action("cancelChoice").click();
+  assert.deepEqual(calls, [["cancelChoice", 2]]);
+});
+
+test("untrusted clicks cannot submit or cancel a website preference", t => {
+  const { action, calls, render } = setup(t);
+  render({ choice: { index: 2, rank: "第一志愿", canConfirm: true, canCancel: true } });
+  action("submitChoice").click();
+  action("cancelChoice").click();
+  assert.deepEqual(calls, []);
+});
+
+test("only explicitly opting into first rank and auto selection passes a rank to the watcher", t => {
+  const { action, calls, get, window } = setup(t, { userClick: true });
+  function chooseFirst() {
+    const rank = get("select:disabled");
+    assert.equal(rank.disabled, true);
+    assert.equal(rank.value, "");
+    get("input").click();
+    assert.equal(rank.disabled, false);
+    rank.value = "第一志愿";
+    rank.dispatchEvent(new window.Event("change"));
+    assert.match(action("confirm").textContent, /提交第一志愿/);
+  }
+  action("watch", 3).click();
+  chooseFirst();
+  get("input").click();
+  get("input").click();
+  action("confirm").click();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), ["watch", 3, { interval: 30, auto: true }]);
+  action("watch", 3).click();
+  chooseFirst();
+  action("confirm").click();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), ["watch", 3, { interval: 30, auto: true, rank: "第一志愿" }]);
+});
+
+test("panel moves clear of an overlapping preference form without disturbing a non-overlapping or folded panel", t => {
+  const { panel, document, window, render } = setup(t);
+  const host = document.getElementById("szu-enrollment-panel");
+  const form = document.createElement("div");
+  document.body.append(form);
+  host.getBoundingClientRect = () => new window.DOMRect(parseFloat(host.style.left), parseFloat(host.style.top), 374, 305);
+  form.getBoundingClientRect = () => new window.DOMRect(30, 140, 205, 130);
+  render({ choice: { index: 2, rank: "第一志愿", canConfirm: true, canCancel: true } });
+  panel.avoid(form);
+  assert.ok(host.getBoundingClientRect().left > form.getBoundingClientRect().right);
+  host.style.left = "400px";
+  panel.avoid(form);
+  assert.equal(host.style.left, "400px");
+  host.style.left = "20px";
+  panel.minimize();
+  panel.avoid(form);
+  assert.equal(host.style.left, "20px");
+  panel.expand();
+  window.innerWidth = 410;
+  form.getBoundingClientRect = () => new window.DOMRect(30, 20, 205, 130);
+  panel.avoid(form);
+  assert.ok(host.getBoundingClientRect().top > form.getBoundingClientRect().bottom);
+});

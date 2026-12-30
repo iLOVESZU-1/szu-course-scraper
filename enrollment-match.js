@@ -56,6 +56,22 @@
     return clean(parts.join(" "));
   }
 
+  // Some lists delegate the first click to the whole teaching-class card.
+  // Never promote a bare course row or an unrecognized second-step button.
+  function isCardEntry(node, course, visible, status) {
+    if (!node.matches(".cv-course-card") || node.querySelector(".cv-course-card,.cv-row")) return false;
+    const headings = [...node.querySelectorAll(".cv-info .cv-info-title")].filter(visible);
+    if (headings.length !== 1) return false;
+    const heading = compact(visibleText(headings[0], visible)).match(/^[\[【](\d+)[\]】](.+)$/);
+    if (!heading || heading[1] !== clean(course.classNumber) || heading[2] !== compact(course.teacher)) return false;
+
+    // A first-preference headcount describes the class, not our own choice.
+    const actions = status.replace(/(?:第?[一二三四五六七八九十\d]+)?志愿(?:学生)?(?:人数|数量|数|[:：]\d+人?)/g, "");
+    if (negative.test(actions) || /选择|更改志愿|修改志愿|已报名|已加入/.test(actions)) return false;
+    const children = node.querySelectorAll(controlSelector + ",select,input,textarea,[role=combobox],[role=option],[role=link],[data-action]");
+    return [...children].filter(visible).every(el => label(el) === "课程详情" && !hasRiskyAction(el));
+  }
+
   function inspect(target, entries, isVisible) {
     if (!validTarget(target)) return { state: "manual", text: "手动课或班级资料不全，请自行核对" };
     const visible = node => node?.isConnected && !node.closest("[hidden],[aria-hidden=true]")
@@ -71,12 +87,14 @@
     const controls = [...node.querySelectorAll(controlSelector)].filter(button => visible(button)
       && button.closest(".cv-course-card,.cv-row") === node && positive.test(label(button)));
     if (controls.some(hasRiskyAction)) return { state: "blocked", text: "入口含其他操作，请在网页核对", node };
-    const hints = controls.flatMap(button => [button.title, button.getAttribute("aria-label")]);
+    const hints = [node, ...controls].flatMap(button => [button.title, button.getAttribute("aria-label")]);
     const text = clean([visibleText(node, visible), ...hints].join(" "));
     const status = compact(text).replace(/(?:已选(?:中|课)?|选中)(?:学生)?(?:人数|数量|名额|数)|已选(?=:?\d)/g, "");
-    if (/已选|选课成功|已加入志愿|已提交志愿|已报志愿|取消志愿|取消选课|退选|退课/.test(status)) {
+    if (/已选|选课成功|已加入志愿|已提交志愿|已报志愿|取消志愿|取消选课|退选|退课/.test(status)
+      || node.matches("[aria-selected=true],[aria-pressed=true],[data-selected=true],.selected,.cv-selected,.cv-course-card-selected")) {
       return { state: "selected", text: "已有选课或志愿标记，请核对", node };
     }
+    if (/请选择志愿/.test(status)) return { state: "blocked", text: "已打开志愿框，请核对志愿", node };
     if (restricted.test(status.replace(/(?:无|不|没有)冲突/g, ""))) {
       return { state: "blocked", text: "当前有冲突或选课限制", node };
     }
@@ -93,17 +111,60 @@
     }
     if (full || seats === 0) return { state: "full", text: "暂无余位", node, seats };
 
-    if (!controls.length) return { state: "unknown", text: "请在网页核对操作或志愿顺序", node, seats };
-    if (controls.length !== 1) return { state: "ambiguous", text: "多个选课入口，请在网页核对", node, seats };
-    const [button] = controls;
+    if (controls.length > 1) return { state: "ambiguous", text: "多个选课入口，请在网页核对", node, seats };
+    if (!controls.length) {
+      if (!isCardEntry(node, course, visible, status)) return { state: "unknown", text: "请在网页核对操作或志愿顺序", node, seats };
+      if (hasRiskyAction(node)) return { state: "blocked", text: "教学班卡片含其他操作，请在网页核对", node, seats };
+    }
+    const button = controls[0] || node;
     if (button.closest("[disabled],[aria-disabled=true],[inert],[class*='disabled' i]")
       || button.ownerDocument.defaultView.getComputedStyle(button).pointerEvents === "none") {
       return { state: "blocked", text: "选课入口不可用或需手动核对", node, seats };
     }
+    if (button === node) return {
+      state: "ready", kind: "card", actionLabel: "打开志愿框", node, button, seats,
+      text: seats === undefined ? "可打开志愿框，余量未知" : "余 " + seats + " 个名额"
+    };
     return { state: "ready", text: seats === undefined ? "可操作，余量未知" : "余 " + seats + " 个名额", node, button, seats };
   }
 
-  const api = { validTarget, inspect };
+  // The inline SZU form replaces the teaching information in the very
+  // same card. Only its own exact controls can perform the second step.
+  function preference(card, isVisible) {
+    const visible = el => el?.isConnected && !el.closest("[hidden],[aria-hidden=true]") && isVisible(el);
+    if (!visible(card) || !card.matches(".cv-course-card.cv-setting")) return null;
+    const forms = [...card.querySelectorAll(":scope > .cv-operate")].filter(visible);
+    if (forms.length !== 1) return null;
+    const [form] = forms;
+    if (![...form.children].some(child => visible(child) && label(child) === "请选择志愿")) return null;
+    const selectors = [...form.querySelectorAll(":scope > .cv-select.cv-flag")].filter(visible);
+    const selector = selectors.length === 1 ? selectors[0] : null;
+    const value = selector ? label(selector) : "";
+    const rank = /^第[一二三]志愿$/.test(value) ? value : "";
+    const controls = [...form.querySelectorAll("button,a,input,[role=button]")].filter(visible);
+    const enabled = el => visible(el) && !el.closest("[disabled],[aria-disabled=true],[inert],[class*='disabled' i],form,a,[formaction]")
+      && el.ownerDocument.defaultView.getComputedStyle(el).pointerEvents !== "none";
+    const control = (className, text) => {
+      const found = controls.filter(el => el.matches("button." + className) && label(el) === text);
+      if (found.length !== 1 || !enabled(found[0]) || found[0].form || found[0].closest(".cv-course-card") !== card
+        || found[0].matches("[type=submit],[type=reset],[form]")) return null;
+      const metadata = ["aria-label", "title", "data-action", "onclick", "id"].map(key => found[0].getAttribute(key)).join(" ");
+      if (/退课|退选|取消志愿|撤销|删除|改选|换班|withdraw|remove|dropCourse|delete/i.test(metadata)) return null;
+      return found[0];
+    };
+    const confirm = control("cv-btn-chose", "选择");
+    const cancel = control("cv-btn-cancel", "取消");
+    const status = compact(visibleText(card, visible)).replace(/(?:无|不|没有)冲突/g, "");
+    const blocked = restricted.test(status) || /已选课|已提交志愿|已加入志愿|退课|退选|已满|满员|额满|无余位|(?:余位|余量|剩余名额):?0(?!\d)/.test(status)
+      || card.matches("[aria-selected=true],[data-selected=true],.selected,.cv-selected,.cv-course-card-selected");
+    return {
+      form, selector, rank, cancel,
+      confirm: rank && !blocked && enabled(selector) && controls.length === 2 && cancel && confirm
+        && !hasRiskyAction(confirm) ? confirm : null
+    };
+  }
+
+  const api = { validTarget, inspect, sameClass, preference };
   globalThis.EnrollmentMatch = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

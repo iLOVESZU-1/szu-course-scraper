@@ -37,7 +37,9 @@
     .review {padding:14px}
     .target {margin:10px 0;padding:10px 12px;border-radius:9px;background:#f0f7f5}
     .review label {margin:10px 0;cursor:pointer}
-    .review select {margin-left:auto}
+    .review select {margin-left:auto;min-width:0}
+    .rank {display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:5px}
+    .rank strong {font-size:16px;color:#087768}
     input {accent-color:#087768;height:16px;width:16px;margin:0}
     .warning {font-size:12px;color:#8c3a24;margin-top:8px}
     footer {justify-content:flex-end;padding:10px 14px;border-top:1px solid #dce8e5}
@@ -127,59 +129,87 @@
       return { li, status, locate, watch, select };
     });
 
+    function trusted(event) {
+      if (!event.isTrusted || !host.isConnected || minimized) return false;
+      return true;
+    }
+
     function canRequest(type, row) {
-      if (!row || data.busy || data.watch) return false;
+      if (!row || data.busy || data.watch || data.choice) return false;
       return type === "select" ? row.state === "ready" : Boolean(row.canWatch);
+    }
+
+    function targetBox(course) {
+      const target = element("div", "target");
+      target.append(element("strong", "", course.courseName), element("p", "", teacher(course)),
+        element("p", "muted", timetable(course)));
+      return target;
     }
 
     function showReview(type, index) {
       const row = data.rows[index];
       if (draft || !canRequest(type, row)) return;
-      const course = courses[index];
       const monitor = type === "watch";
-      const target = element("div", "target");
-      target.append(element("strong", "", course.courseName), element("p", "", teacher(course)),
-        element("p", "muted", timetable(course)));
-      if (row.actionLabel) target.append(element("p", "muted", "官网按钮「" + row.actionLabel + "」"));
-      const heading = element("h3", "", monitor ? "只监测这个班" : "确认目标教学班");
+      const card = row.kind === "card";
+      const target = targetBox(courses[index]);
+      if (row.actionLabel && !card) target.append(element("p", "muted", "官网按钮「" + row.actionLabel + "」"));
+      const heading = element("h3", "", monitor ? "只监测这个班" : card ? "第 1 步 · 核对教学班" : "确认目标教学班");
       review.replaceChildren(heading, target);
       const interval = element("select");
       const auto = element("input");
+      const rank = element("select");
+      const policy = element("label", "", "遇到志愿框");
+      let requestedRank = "";
       auto.type = "checkbox";
       if (monitor) {
         for (const seconds of [30, 45, 60]) interval.add(new Option(seconds + " 秒", String(seconds)));
         const frequency = element("label", "", "检查间隔 · 最多 10 次");
         frequency.append(interval);
-        const choice = element("label");
-        choice.append(auto, "明确有余位时点一次选课");
-        review.append(frequency, choice, element("p", "muted", "默认只提醒。勾选后，有明确余位时仅点一次该班选课入口，可能直接提交。请保持选课页在前台。"));
+        const attempt = element("label");
+        attempt.append(auto, "明确有余位时点一次选课");
+        rank.add(new Option("手动确认", ""));
+        rank.add(new Option("仅在官网显示第一志愿时提交", "第一志愿"));
+        rank.disabled = policy.hidden = true;
+        policy.append(rank);
+        review.append(frequency, attempt, policy, element("p", "muted",
+          "默认只提醒，请保持选课页在前台。开启抢课后可能直接提交。遇到志愿框时，默认等你确认。"));
+      } else if (card) {
+        review.append(element("p", "", "下一步会打开该班的志愿框，请核对志愿顺序后再提交。"));
       } else {
         review.append(element("p", "", "确认后会点击一次该班官网选课入口，可能直接提交选课。"));
       }
-      review.append(element("p", "muted", "请本人处理官网确认、志愿顺序和验证码。选课结果以官网为准。"));
+      review.append(element("p", "muted", "官网验证由你本人完成，结果以官网为准。"));
       const warning = element("p", "warning");
       review.append(warning);
       const cancel = button("cancel", "取消", cancelReview);
-      const confirm = button("confirm", monitor ? "开始提醒" : "确认选课", event => {
-        if (!event.isTrusted || !host.isConnected || draft?.confirm !== confirm || confirm.disabled) return;
+      const confirm = button("confirm", monitor ? "开始提醒" : card ? "打开志愿框" : "确认选课", event => {
+        if (!trusted(event) || draft?.confirm !== confirm || confirm.disabled) return;
         const current = data.rows[index];
-        if (!canRequest(type, current) || current.actionLabel !== draft.actionLabel) return;
+        if (!canRequest(type, current) || current.actionLabel !== draft.actionLabel || current.kind !== draft.kind) return;
         const options = monitor ? { interval: Number(interval.value), auto: auto.checked } : undefined;
+        if (options?.auto && requestedRank && requestedRank === rank.value) options.rank = requestedRank;
         cancelReview();
         onAction(type, index, options);
       }, "main");
       auto.addEventListener("change", () => {
+        requestedRank = rank.value = "";
+        rank.disabled = policy.hidden = !auto.checked;
         confirm.textContent = auto.checked ? "确认并启动抢课" : "开始提醒";
       });
+      rank.addEventListener("change", event => {
+        requestedRank = trusted(event) && auto.checked && rank.value === "第一志愿" ? rank.value : "";
+        rank.value = requestedRank;
+        confirm.textContent = requestedRank ? "确认抢课并提交第一志愿" : auto.checked ? "确认并启动抢课" : "开始提醒";
+      });
       footer.replaceChildren(cancel, confirm);
-      draft = { index, type, actionLabel: row.actionLabel, confirm, warning };
+      draft = { index, type, actionLabel: row.actionLabel, kind: row.kind, confirm, warning };
       refresh();
       review.scrollTop = 0;
       cancel.focus({ preventScroll: true });
     }
 
     function cancelReview() {
-      if (!draft) return;
+      if (!draft || draft.type === "choice") return;
       const { index, type } = draft;
       draft = null;
       review.replaceChildren();
@@ -188,20 +218,61 @@
       items[index][type].focus({ preventScroll: true });
     }
 
+    // Bind both buttons to a snapshot of the displayed rank. A change in
+    // the website's dropdown invalidates even a queued click on the old one.
+    function showChoice(choice) {
+      const { index, rank } = choice;
+      const validRank = /^第[一二三]志愿$/.test(rank);
+      if (draft?.type !== "choice" || draft.index !== index || draft.rank !== rank) {
+        if (draft?.type !== "choice" || draft.index !== index) minimized = false;
+        const status = element("p", "rank", "官网当前志愿");
+        status.setAttribute("role", "status");
+        status.append(element("strong", "", validRank ? rank : "请核对"));
+        const warning = element("p", "warning");
+        review.replaceChildren(element("h3", "", "第 2 步 · 确认志愿"), targetBox(courses[index]), status,
+          element("p", "muted", "如需修改，请在官网志愿框的下拉菜单中选择。提交会点击官网的「选择」，请核对结果。"), warning);
+        const act = event => {
+          const current = data.choice;
+          if (!trusted(event) || draft?.confirm !== confirm || current?.index !== index || current.rank !== rank
+            || event.currentTarget.disabled || data.busy || data.watch) return;
+          const submit = event.currentTarget === confirm;
+          if (submit ? !validRank || !current.canConfirm : !current.canCancel) return;
+          confirm.disabled = cancel.disabled = true;
+          if (submit) onAction("submitChoice", index, { rank });
+          else onAction("cancelChoice", index);
+        };
+        const cancel = button("cancelChoice", "取消", act);
+        const confirm = button("submitChoice", validRank ? "提交" + rank : "提交志愿", act, "main");
+        footer.replaceChildren(cancel, confirm);
+        draft = { type: "choice", index, rank, cancel, confirm, warning };
+        review.scrollTop = 0;
+      }
+      const blocked = Boolean(data.busy || data.watch);
+      draft.cancel.disabled = blocked || !choice.canCancel;
+      draft.confirm.disabled = blocked || !validRank || !choice.canConfirm;
+      draft.warning.textContent = choice.reason || (validRank ? "" : "请在官网确认志愿顺序。");
+    }
+
     function foldPanel(value) {
       minimized = value;
       refresh();
     }
 
     function refresh() {
-      const { rows, busy, notice, watch } = data;
+      const { rows, busy, notice, watch, choice } = data;
       const watching = watch && courses[watch.index];
-      const locked = Boolean(busy || watch);
+      const locked = Boolean(busy || watch || choice);
+      if (choice && courses[choice.index]) showChoice(choice);
+      else if (draft?.type === "choice") {
+        draft = null;
+        review.replaceChildren();
+        footer.replaceChildren();
+      }
       fold.textContent = minimized ? "+" : "−";
       fold.title = minimized ? "展开按表选课" : "收起按表选课";
       fold.setAttribute("aria-label", fold.title);
       fold.setAttribute("aria-expanded", String(!minimized));
-      stop.hidden = !watch && !busy;
+      stop.hidden = Boolean(choice) || (!watch && !busy);
       bar.hidden = list.hidden = minimized || Boolean(draft);
       review.hidden = footer.hidden = minimized || !draft;
       scan.disabled = locked;
@@ -209,10 +280,10 @@
       banner.textContent = notice || "";
       title.textContent = watching
         ? (watch.auto ? "抢课监测中" : "余位提醒中") + " · 剩 " + watch.remaining + " 次"
-        : "按表选课";
+        : choice ? "待确认志愿" : "按表选课";
       subtitle.textContent = watching
         ? `每 ${watch.interval} 秒 · ${watching.courseName} ${teacher(watching)}`
-        : minimized && notice ? notice : label;
+        : choice && minimized ? courses[choice.index]?.courseName : minimized && notice ? notice : label;
       subtitle.title = subtitle.textContent;
       count.textContent = `共 ${courses.length} 项 · 可选 ${rows.filter(row => row?.state === "ready").length} · 已选或有志愿 ${rows.filter(row => row?.state === "selected").length}`;
       items.forEach(({ li, status, locate, watch, select }, index) => {
@@ -222,12 +293,13 @@
         locate.hidden = row.state === "manual" || row.state === "pending";
         watch.hidden = !row.canWatch;
         select.hidden = row.state !== "ready";
+        select.textContent = row.kind === "card" ? "选志愿" : "选课";
         select.title = row.actionLabel || "选课";
         locate.disabled = watch.disabled = select.disabled = locked;
       });
-      if (draft) {
+      if (draft && draft.type !== "choice") {
         const target = rows[draft.index];
-        const changed = !canRequest(draft.type, target) || target.actionLabel !== draft.actionLabel;
+        const changed = !canRequest(draft.type, target) || target.actionLabel !== draft.actionLabel || target.kind !== draft.kind;
         if (changed) {
           draft.confirm.disabled = true;
           draft.warning.textContent = "目标班级状态已改变，请取消后重新核对。";
@@ -240,6 +312,21 @@
       const bound = (v, max) => Math.max(0, Math.min(v, max));
       host.style.left = bound(x, window.innerWidth - host.offsetWidth) + "px";
       host.style.top = bound(y, window.innerHeight - host.offsetHeight) + "px";
+    }
+
+    function avoid(form) {
+      if (!host.isConnected || !form?.isConnected || minimized || drag) return;
+      const box = host.getBoundingClientRect();
+      const target = form.getBoundingClientRect();
+      if (!target.width || !target.height || box.right <= target.left || box.left >= target.right ||
+          box.bottom <= target.top || box.top >= target.bottom) return;
+      // Keep the space above and below the site's dropdown free if possible.
+      const right = window.innerWidth - box.width - 12;
+      const bottom = window.innerHeight - box.height - 12;
+      if (target.right + 12 <= right) clamp(right, box.top);
+      else if (target.left >= box.width + 24) clamp(12, box.top);
+      else if (target.top >= box.height + 24) clamp(box.left, 12);
+      else if (target.bottom + 12 <= bottom) clamp(box.left, bottom);
     }
 
     let drag;
@@ -263,6 +350,7 @@
     refresh();
     return {
       render(next) { data = next; refresh(); },
+      avoid,
       minimize() { foldPanel(true); },
       expand() { foldPanel(false); },
       connected() { return host.isConnected; },

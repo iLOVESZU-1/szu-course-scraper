@@ -1027,8 +1027,10 @@
     }
   }
 
+  const pagePrefixes = ["recommend", "program", "public"];
+
   function findPageControl(direction) {
-    for (const prefix of ["recommend", "public"]) {
+    for (const prefix of pagePrefixes) {
       const control = document.getElementById(prefix + (direction === "next" ? "Down" : "Up"));
       if (control && isVisible(control)) {
         return canReadControl(control) && !atPageBoundary(control, direction) ? control : null;
@@ -1056,7 +1058,7 @@
 
   function isPageControl(node, direction) {
     const next = direction === "next";
-    if (["recommend", "public"].some((prefix) => node.id === prefix + (next ? "Down" : "Up"))) return true;
+    if (pagePrefixes.some((prefix) => node.id === prefix + (next ? "Down" : "Up"))) return true;
     const label = next ? /^(?:下一?[页頁]|next(?:\s*page)?|›|»)$/i : /^(?:上一?[页頁]|prev(?:ious)?(?:\s*page)?|‹|«)$/i;
     const marker = next ? /(?:^|[-_\s])next(?:$|[-_\s])/i : /(?:^|[-_\s])prev(?:ious)?(?:$|[-_\s])/i;
     return [node.textContent, node.getAttribute("aria-label"), node.title].some((text) => label.test(oneLine(text)))
@@ -1077,7 +1079,7 @@
       const previous = findPageControl("previous");
       if (!previous) {
         // A disabled or missing previous link is not proof that we are on page one.
-        const anchors = document.querySelectorAll("#recommendUp,#recommendDown,#publicUp,#publicDown");
+        const anchors = document.querySelectorAll(pagePrefixes.map(prefix => `#${prefix}Up,#${prefix}Down`).join(","));
         return ![...anchors].some((node) => isVisible(node) && readPageInfo(node)?.current > 1);
       }
       const before = pageSignature();

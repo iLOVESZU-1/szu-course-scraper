@@ -1435,7 +1435,7 @@ function restorePlanSession(saved) {
   document.querySelector(`input[name="exportMode"][value="${state.exportMode}"]`).checked = true;
   // The 0.10 layout schema is unchanged. Retain the user's chosen section
   // combination across this upgrade when every course key still matches.
-  if (!Array.isArray(saved.planResult?.plans) || ![chrome.runtime.getManifest().version, "0.11.0", "0.10.0"].includes(saved.version)
+  if (!Array.isArray(saved.planResult?.plans) || ![chrome.runtime.getManifest().version, "0.12.0", "0.11.0", "0.10.0"].includes(saved.version)
     || !saved.planResult.plans.every(plan => Number.isInteger(plan?.layoutIndex) && Number.isInteger(plan.variantIndex)
       && Array.isArray(plan.metrics?.dayCounts) && Array.isArray(plan.courseKeys))
     || saved.resultScrapedAt !== (state.result?.scrapedAt || "")

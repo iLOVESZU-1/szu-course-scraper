@@ -92,6 +92,7 @@ function fixture(t, seats = 2) {
           connected: () => connected,
           close() { connected = false; },
           minimize() {},
+          expand() {},
           render(view) { this.view = view; },
           async act(type, options = {}) { await onAction(type, 0, options); await settle(); }
         };
@@ -122,6 +123,186 @@ function fixture(t, seats = 2) {
   return { document, card, clicks, trigger, details, autoScan, send, open, tick, timers };
 }
 
+// The real choice replaces the visible contents of the same card. Both
+// sections have a choice UI, so a global "选择" lookup would pick the wrong one.
+function choiceFixture(t, { seats = 2, rank = "第一志愿", wrongCard = false } = {}) {
+  const page = fixture(t, seats);
+  const actions = [];
+  const first = page.document.getElementById("card01");
+  function show(card, open) {
+    card.classList.toggle("cv-setting", open);
+    card.querySelector(".cv-info").hidden = open;
+    card.querySelector(".seats").hidden = open;
+    card.querySelector(".cv-operate").hidden = !open;
+  }
+  for (const card of [first, page.card]) {
+    card.querySelector("button").remove();
+    card.insertAdjacentHTML("beforeend", `
+      <div class="cv-operate" hidden>
+        <div>请选择志愿</div>
+        <div class="cv-select cv-flag">${rank}</div>
+        <div><button class="cv-btn cv-btn-chose">选择</button><button class="cv-btn cv-btn-cancel">取消</button></div>
+      </div>`);
+    card.onclick = event => {
+      if (!event.target.closest(".cv-operate")) {
+        actions.push([card.id, "打开"]);
+        show(wrongCard ? first : card, true);
+      } else if (event.target.matches("button")) {
+        actions.push([card.id, event.target.textContent, card.querySelector(".cv-flag").textContent]);
+        // Even a submission can leave the card apparently available while
+        // waiting for the server. The panel must still prevent a second one.
+        show(card, false);
+      }
+    };
+  }
+  return { ...page, actions, flag: page.card.querySelector(".cv-flag") };
+}
+
+test("opening the matching card waits for the user's choice, then submits that section only once", async t => {
+  const page = choiceFixture(t);
+  const panel = await page.open();
+  await panel.act("locate");
+  assert.deepEqual(page.actions, []);
+  assert.equal(panel.view.rows[0].kind, "card");
+  await panel.act("select");
+  assert.deepEqual(page.actions, [["card02", "打开"]]);
+  assert.equal(panel.view.choice?.index, 0);
+  assert.equal(panel.view.choice.rank, "第一志愿");
+  assert.equal(panel.view.choice.canConfirm, true);
+  assert.deepEqual(page.clicks, []);
+  await panel.act("submitChoice", { rank: "第一志愿" });
+  await panel.act("submitChoice", { rank: "第一志愿" });
+  await panel.act("locate");
+  await panel.act("select");
+  assert.deepEqual(page.actions, [["card02", "打开"], ["card02", "选择", "第一志愿"]]);
+  assert.deepEqual(page.clicks, ["card02"]);
+});
+
+test("cancelling a choice releases this section for a fresh review", async t => {
+  const page = choiceFixture(t);
+  const panel = await page.open();
+  await panel.act("select");
+  assert.equal(panel.view.choice?.canCancel, true);
+  await panel.act("cancelChoice");
+  assert.ok(!panel.view.choice);
+  await panel.act("locate");
+  await panel.act("select");
+  assert.deepEqual(page.actions, [["card02", "打开"], ["card02", "取消", "第一志愿"], ["card02", "打开"]]);
+  assert.equal(panel.view.choice?.canConfirm, true);
+});
+
+test("an explicit first-step button can also open the official in-card rank picker", async t => {
+  const page = choiceFixture(t);
+  page.card.querySelector(".cv-info").insertAdjacentHTML("beforeend", '<button type="button">选课</button>');
+  const panel = await page.open();
+  assert.equal(panel.view.rows[0].actionLabel, "选课");
+  await panel.act("select");
+  assert.equal(panel.view.choice?.rank, "第一志愿");
+  assert.deepEqual(page.actions, [["card02", "打开"]]);
+  await panel.act("submitChoice", {rank: "第一志愿"});
+  assert.deepEqual(page.actions, [["card02", "打开"], ["card02", "选择", "第一志愿"]]);
+});
+
+test("changing the official rank updates the review and invalidates its old confirmation", async t => {
+  const page = choiceFixture(t);
+  const panel = await page.open();
+  await panel.act("select");
+  page.flag.textContent = "第二志愿";
+  await settle();
+  assert.equal(panel.view.choice?.rank, "第二志愿");
+  await panel.act("submitChoice", { rank: "第一志愿" });
+  assert.deepEqual(page.clicks, []);
+  await panel.act("submitChoice", { rank: "第二志愿" });
+  assert.deepEqual(page.actions, [["card02", "打开"], ["card02", "选择", "第二志愿"]]);
+});
+
+test("a preference selector appearing on a sibling card cannot be confirmed", async t => {
+  const page = choiceFixture(t, { wrongCard: true });
+  const panel = await page.open();
+  await panel.act("select");
+  assert.deepEqual(page.actions, [["card02", "打开"]]);
+  assert.ok(!panel.view.choice?.canConfirm);
+  await panel.act("submitChoice", { rank: "第一志愿" });
+  assert.deepEqual(page.clicks, []);
+});
+
+test("a website choice opened before the panel is never claimed by the extension", async t => {
+  const page = choiceFixture(t);
+  page.card.click();
+  const panel = await page.open();
+  await panel.act("select");
+  await panel.act("submitChoice", { rank: "第一志愿" });
+  assert.deepEqual(page.actions, [["card02", "打开"]]);
+  assert.ok(!panel.view.choice?.canConfirm);
+});
+
+test("an official cancel closes the matching review, even without a panel action", async t => {
+  const page = choiceFixture(t);
+  const panel = await page.open();
+  await panel.act("select");
+  page.card.querySelector(".cv-btn-cancel").click();
+  await settle();
+  assert.ok(!panel.view.choice);
+  await panel.act("submitChoice", { rank: "第一志愿" });
+  assert.deepEqual(page.actions, [["card02", "打开"], ["card02", "取消", "第一志愿"]]);
+});
+
+for (const [reason, change] of [
+  ["course number", page => { page.document.querySelector(".cv-num").textContent = "9999999999"; }],
+  ["card replacement", page => page.card.replaceWith(page.card.cloneNode(true))],
+  ["a disabled official button", page => { page.card.querySelector(".cv-btn-chose").disabled = true; }],
+  ["official dialog", page => { page.document.querySelector('[role="dialog"]').hidden = false; }],
+  ["verification challenge", page => page.document.body.insertAdjacentHTML("beforeend", '<div role="alert">请输入验证码</div>')],
+  ["a stop request", (_, panel) => panel.act("stop")],
+  ["a new layout", page => page.send("UPDATE_CALENDAR", { courses: [{ courseName: "换班", day: 2, start: 3, end: 4 }] })]
+]) {
+  test("a pending rank cannot be submitted after a change to " + reason, async t => {
+    const page = choiceFixture(t);
+    const panel = await page.open();
+    await panel.act("select");
+    assert.equal(panel.view.choice?.canConfirm, true);
+    await change(page, panel);
+    await panel.act("submitChoice", { rank: "第一志愿" });
+    assert.deepEqual(page.clicks, []);
+  });
+}
+
+test("first-choice opt-in cannot turn capacity and application totals into a vacancy", async t => {
+  const page = choiceFixture(t, { seats: 0 });
+  const panel = await page.open();
+  await panel.act("watch", { interval: 30, auto: true, rank: "第一志愿" });
+  page.trigger.addEventListener("click", () => {
+    if (!page.details.hidden) page.card.querySelector(".seats").textContent = "容量：20 第一志愿人数：10";
+  });
+  await page.tick();
+  assert.deepEqual(page.actions, []);
+  await panel.act("stop");
+});
+
+for (const [name, options, displayed, submitted] of [
+  ["manual rank review by default", {}, "第一志愿", false],
+  ["only the opted-in first rank", { rank: "第一志愿" }, "第一志愿", true],
+  ["manual review when the site offers a different rank", { rank: "第一志愿" }, "第二志愿", false]
+]) {
+  test("a vacancy on a two-step card allows " + name, async t => {
+    const page = choiceFixture(t, { seats: 0, rank: displayed });
+    const panel = await page.open();
+    await panel.act("watch", { interval: 30, auto: true, ...options });
+    page.trigger.addEventListener("click", () => {
+      if (!page.details.hidden) page.card.querySelector(".seats").textContent = "剩余名额：2";
+    });
+    await page.tick();
+    assert.equal(page.timers.size, 0);
+    assert.ok(!panel.view.watch);
+    if (submitted) {
+      assert.deepEqual(page.actions, [["card02", "打开"], ["card02", "选择", "第一志愿"]]);
+    } else {
+      assert.deepEqual(page.actions, [["card02", "打开"]]);
+      assert.equal(panel.view.choice?.rank, displayed);
+    }
+  });
+}
+
 test("reading, opening, cross-checking and locating a plan never make a selection", async t => {
   const page = fixture(t);
   await page.autoScan();
@@ -139,8 +320,8 @@ test("locating a class on another page navigates and expands without selecting i
   number.textContent = "2222000002";
   page.trigger.click();
   page.document.body.insertAdjacentHTML("beforeend",
-    '<nav><a id="recommendUp">上一页</a><span>共2页数据，当前第1页。</span><a id="recommendDown">下一页</a></nav>');
-  page.document.querySelector("#recommendDown").onclick = () => {
+    '<nav><a id="programUp">上一页</a><span>共2页数据，当前第1页。</span><a id="programDown">下一页</a></nav>');
+  page.document.querySelector("#programDown").onclick = () => {
     number.textContent = target.courseNumber;
     page.document.querySelector("nav span").textContent = "共2页数据，当前第2页。";
   };
@@ -282,6 +463,17 @@ for (const auto of [false, true]) {
     assert.ok(!panel.view.watch);
   });
 }
+
+test("first-rank-only mode cannot activate an unranked direct submission", async t => {
+  const page = fixture(t, 0);
+  const panel = await page.open();
+  await panel.act("watch", { interval: 30, auto: true, rank: "第一志愿" });
+  page.card.querySelector(".seats").textContent = "余量：1";
+  await page.tick();
+  assert.deepEqual(page.clicks, []);
+  assert.equal(page.timers.size, 0);
+  assert.match(panel.view.notice, /志愿顺序/);
+});
 
 test("capacity and application totals do not establish a vacancy for automatic selection", async t => {
   const page = fixture(t, 0);
