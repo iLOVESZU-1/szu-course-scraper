@@ -76,10 +76,26 @@ main > section, #groupPicker { display: flex; flex-direction: column; height: 10
 .processed .group-class-count { color: var(--green) }
 .selection { border-top: 1px solid var(--border); padding-top: 10px; font-weight: 600; font-size: 13px }
 #selectedGroupCount { color: var(--green); white-space: nowrap }
-.planner-controls { grid-template-columns: 1fr 1.4fr 1fr }
-#advancedOptions, #filterOptions { grid-template-columns: repeat(3, minmax(0, 1fr)) }
-#planBox { background: var(--soft); border-radius: 10px; padding: 10px; margin-top: 10px }
-#planSelect { flex: 1; font-size: 12px; height: 33px; padding: 0 6px }
+.planner-controls { grid-template-columns: 1fr 1.25fr 1fr .9fr; gap: 7px }
+.planner-controls select, .planner-controls button { padding: 0 8px }
+#editTimeGrid { color: var(--green); border-color: #99c7bf }
+#editTimeGrid.active { background: var(--soft); border-color: #69aa9c }
+#filterOptions { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+#advancedOptions { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 7px 9px; margin-top: 8px }
+#expandAdvanced { width: 100%; justify-content: space-between; background: var(--surface); padding: 0 10px; margin-top: 6px; height: 28px; color: var(--muted) }
+#expandAdvanced::after { content: "修改  ▾"; color: var(--green) }
+#expandAdvanced[aria-expanded=true]::after { content: "收起  ▴" }
+#advancedOptions select { font-size: 12px; margin-top: 2px; height: 29px }
+#advancedOptions label:has(:disabled) { color: #7d9492 }
+#planBox { background: var(--soft); border-radius: 10px; padding: 8px 10px; margin-top: 8px }
+#planSelect, #variantSelect { flex: 1; font-size: 12px; height: 33px; padding: 0 6px; text-overflow: ellipsis }
+#planSelect { font-weight: 600 }
+#variantRow { margin-top: 6px; color: #275a51; font-size: 12px }
+#variantRow label { padding: 0 3px; font-weight: 600 }
+#variantSelect { height: 29px; color: var(--ink) }
+#planBox:not([hidden]) + .result-head { margin-top: 7px }
+#planner:has(#planBox:not([hidden])) .table-wrap { min-height: 109px }
+#planner > :not(.table-wrap) { flex-shrink: 0 }
 #showCalendar { color: var(--green); height: 33px; border-color: #acd6cc }
 #planMeta { color: #285a52; font-size: 12px; margin-top: 6px }
 #planMeta:empty { margin: 0 }

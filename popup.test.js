@@ -339,7 +339,9 @@ test("rules combine a pinned class, required course, block and fractional credit
     courseRule(popup, "数据结构");
   }
   await generateFromPopup(popup);
-  const select = popup.el("planSelect");
+  assert.equal(popup.el("planSelect").options.length, 2, "same layout is listed once after the placeholder");
+  const select = popup.el("variantSelect");
+  assert.equal(popup.el("variantRow").hidden, false);
   const plans = [...select.options].filter((option) => option.value !== "");
   assert.equal(plans.length, 2, popup.el("status").textContent);
   for (const option of plans) {
@@ -355,7 +357,8 @@ test("rules combine a pinned class, required course, block and fractional credit
   popup.window.close();
 
   const reopened = await openPopup(t, { store });
-  assert.equal(reopened.el("planSelect").value, "1");
+  assert.equal(reopened.el("planSelect").value, "0");
+  assert.equal(reopened.el("variantSelect").value, "1");
   assert.equal(reopened.el("minCredits").value, "5.5");
   assert.equal(reopened.el("maxCredits").value, "5.5");
   reopened.el("showCandidates").click();
@@ -366,6 +369,109 @@ test("rules combine a pinned class, required course, block and fractional credit
   assert.equal(reopened.el("downloadAllPlans").disabled, true);
   assert.equal(reopened.el("planSelect").disabled, true);
   assert.ok([...popup.messages, ...reopened.messages].every((m) => ["UPDATE_CALENDAR", "CLOSE_CALENDAR"].includes(m.type)));
+});
+
+function changeSelect(popup, id, option) {
+  const select = popup.el(id);
+  select.value = option;
+  assert.equal(select.value, option);
+  select.dispatchEvent(new popup.window.Event("change", { bubbles: true }));
+}
+
+function editGrid(popup) {
+  const dialog = popup.el("timeGridDialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  popup.el("editTimeGrid").click();
+  assert.ok(dialog.open);
+  return selector => dialog.querySelector(selector).click();
+}
+
+test("time grid applies to every layout, cancellation and reopening keep saved targets", async t => {
+  const store = {};
+  const lab = { courseName: "短期实验", credits: 1, time: "第4、14周 周四 7-8节" };
+  const base = ["一","二","三"].map(day => ({
+    courseName: "课" + day, time: "1-17周 周" + day + " 3-4节", credits: 2
+  }));
+  saveResult(store, resultFor([...base, lab, { courseName: "不排", time: "周五 3节" }, { courseName: "午课", time: "周一 7节" }]));
+  const popup = await openPopup(t, { store });
+  changeSelect(popup, "strategySelect", "long-break");
+  changeSelect(popup, "planningMode", "advanced");
+  assert.equal(popup.el("extraWeeks").disabled, true);
+  changeSelect(popup, "maxDaysSelect", "3");
+  assert.equal(popup.el("extraWeeks").disabled, false);
+  changeSelect(popup, "extraWeeks", "2");
+  const click = editGrid(popup);
+  click('[data-day="5"]');
+  click('[data-slot="1:7"]');
+  click('[data-mode="required"]');
+  click('[data-day="2"]');
+  click('[data-slot="4:8"]');
+  click("#timeGridApply");
+  await generateFromPopup(popup);
+  const select = popup.el("planSelect");
+  assert.match(select.selectedOptions[0].textContent, /3\/4 天/);
+  assert.equal(popup.el("advancedOptions").hidden, true);
+  assert.match(popup.el("expandAdvanced").textContent, /允许超限 2 周/);
+  popup.el("expandAdvanced").click();
+  assert.equal(popup.el("advancedOptions").hidden, false);
+  assert.match(popup.el("planMeta").textContent, /最忙 4 天/);
+  assert.match(popup.el("planMeta").textContent, /4周、14周/);
+  for (const option of [...select.options].slice(1)) {
+    changeSelect(popup, "planSelect", option.value);
+    const text = popup.el("courseRows").textContent;
+    assert.match(text, /课二/);
+    assert.match(text, /短期实验/);
+    assert.doesNotMatch(text, /不排|午课/);
+  }
+  {
+    const cancel = editGrid(popup);
+    cancel("#timeGridClear");
+    cancel("#timeGridCancel");
+  }
+  const restored = await openPopup(t, { store });
+  assert.equal(restored.el("planSelect").value, select.value);
+  assert.equal(restored.el("extraWeeks").value, "2");
+  assert.equal(restored.el("strategySelect").value, "long-break");
+  assert.match(restored.el("editTimeGrid").textContent, /4/);
+  const apply = editGrid(restored);
+  const dialog = restored.el("timeGridDialog");
+  assert.equal(dialog.querySelectorAll("[data-slot]").length, 105);
+  assert.equal(dialog.querySelector('[data-day="5"]').dataset.state, "free");
+  assert.equal(dialog.querySelector('[data-slot="4:8"]').dataset.state, "required");
+  apply("#timeGridClear");
+  apply('[data-mode="required"]');
+  apply('[data-slot="7:14"]');
+  apply("#timeGridApply");
+  assert.equal(restored.el("planSelect").disabled, true);
+  await generateFromPopup(restored);
+  assert.match(restored.el("status").textContent, /周日.*14.*没有/);
+  assert.equal(restored.el("showCalendar").disabled, true);
+});
+
+test("equivalent times get a second selector, different layouts and preview remain accessible", async t => {
+  const store = {};
+  const many = Array.from({ length: 12 }, (_, i) => ({ ...classes[0], classNumber: String(i + 1), teacher: "教师" + (i + 1) }));
+  saveResult(store, resultFor([...many, { ...classes[1], time: "1-17周 星期一 5-6节" }]));
+  const popup = await openPopup(t, { store });
+  await generateFromPopup(popup);
+  const layout = popup.el("planSelect");
+  assert.equal(layout.options.length, 3);
+  assert.match(layout.options[1].textContent, /周一[35]节/);
+  const multiple = [...layout.options].find(option => option.textContent.includes("12 组"));
+  changeSelect(popup, "planSelect", multiple.value);
+  assert.equal(popup.el("variantSelect").options.length, 12);
+  const target = popup.el("variantSelect").options[8];
+  assert.match(target.textContent, /教师9/);
+  changeSelect(popup, "variantSelect", target.value);
+  assert.match(popup.el("courseRows").textContent, /教师9/);
+  assert.match(popup.messages.at(-1).payload.courses[0].teacher, /教师9/);
+  const reopened = await openPopup(t, { store });
+  assert.equal(reopened.el("variantSelect").value, target.value);
+  assert.match(reopened.el("courseRows").textContent, /教师9/);
+  changeSelect(reopened, "planSelect", multiple.value === "0" ? "1" : "0");
+  assert.equal(reopened.el("variantRow").hidden, true);
+  assert.match(reopened.el("courseRows").textContent, /乙老师/);
 });
 
 test("individual exclusions persist and can be restored without re-enabling another class", async (t) => {

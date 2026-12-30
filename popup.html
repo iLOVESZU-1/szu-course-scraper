@@ -6,7 +6,9 @@
   <title>深大排课助手</title>
   <link rel="stylesheet" href="popup.css">
   <link rel="stylesheet" href="manual-course.css">
+  <link rel="stylesheet" href="time-grid.css">
   <script src="scheduler.js" defer></script>
+  <script src="time-grid.js" defer></script>
   <script src="manual-course.js" defer></script>
   <script src="rules.js" defer></script>
   <script src="popup.js" defer></script>
@@ -120,12 +122,14 @@
           <option value="simple">简单排课</option><option value="advanced">自定义排课</option>
         </select>
         <select id="strategySelect" aria-label="排课策略">
-          <option value="compact">最少上课天数</option><option value="no-early">尽量避开第 1–2 节</option><option value="max-courses">最多课程数</option>
+          <option value="compact">最少上课天数</option><option value="long-break">优先连休</option><option value="no-early">尽量避开早课</option><option value="max-courses">最多课程数</option>
         </select>
+        <button id="editTimeGrid" aria-haspopup="dialog" aria-controls="timeGridDialog" disabled>指定时间</button>
         <button id="generatePlans" class="primary" disabled>生成方案</button>
       </div>
+      <button class="link" id="expandAdvanced" aria-controls="advancedOptions" aria-expanded="false" hidden></button>
       <div id="advancedOptions" class="settings" hidden>
-        <label>上课天数
+        <label>每周上课天数
           <select id="maxDaysSelect"><option value="0">不限</option>
             <option value="1">最多 1 天</option><option value="2">最多 2 天</option>
             <option value="3">最多 3 天</option><option value="4">最多 4 天</option>
@@ -133,17 +137,27 @@
             <option value="7">最多 7 天</option>
           </select>
         </label>
-        <label>早课（第 1–2 节）
+        <label title="本学期允许超过每周上课天数的周数，仍须满足指定时间">允许超限
+          <select id="extraWeeks" disabled><option value="0">严格限制</option>
+            <option value="1">最多 1 周</option><option value="2">最多 2 周</option>
+            <option value="3">最多 3 周</option><option value="4">最多 4 周</option>
+          </select>
+        </label>
+        <label>早课（1–2 节）
           <select id="earlyPolicySelect"><option value="allow">不限</option><option value="forbid">不排早课</option><option value="require">必须有早课</option></select>
         </label>
-        <label>晚课（第 11 节起）
+        <label>晚课（11 节起）
           <select id="eveningPolicySelect"><option value="allow">不限</option><option value="forbid">不排晚课</option><option value="require">必须有晚课</option></select>
         </label>
       </div>
       <div class="plan-box" id="planBox" hidden>
         <div class="line">
-          <select id="planSelect" aria-label="切换排课方案" disabled><option value="">尚未生成方案</option></select>
+          <select id="planSelect" aria-label="选择时间布局" disabled><option value="">尚未生成方案</option></select>
           <button id="showCalendar" disabled>网页预览</button>
+        </div>
+        <div id="variantRow" class="line" hidden>
+          <label for="variantSelect">同布局换班</label>
+          <select id="variantSelect" aria-label="选择相同布局的课程与班级组合" disabled></select>
         </div>
         <div id="planMeta"></div>
       </div>
@@ -196,6 +210,7 @@
       <button id="clearAllCache" class="link danger" disabled>清空缓存</button>
     </div>
   </footer>
+  <dialog id="timeGridDialog" aria-label="指定上课时间"></dialog>
   <dialog id="confirmClear">
     <h2 id="confirmTitle">清空缓存</h2><p id="confirmText"></p>
     <form method="dialog"><button value="no" autofocus>取消</button><button class="danger-solid" value="yes">确认清空</button></form>

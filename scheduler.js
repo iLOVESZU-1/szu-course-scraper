@@ -11,6 +11,24 @@
   const ODD_WEEKS = 0x15555555;
   const EVEN_WEEKS = DEFAULT_WEEK_MASK ^ ODD_WEEKS;
   const MAX_BEAM_WIDTH = 1200;
+  // Each teaching week is a seven-bit set, Monday first. Cache all 128
+  // shapes, including weekends, so ranking partial timetables stays cheap.
+  const WEEK_PATTERNS = Array.from({ length: 128 }, (_, mask) => {
+    let count = 0, longest = 0, start = 0, prefix = 0, suffix = 0;
+    for (let day = 1; day <= 7; day++) {
+      if (mask & (1 << (day - 1))) {
+        count++;
+        suffix = 0;
+      } else {
+        if (!count) prefix++;
+        if (++suffix >= longest) {
+          longest = suffix;
+          start = day - suffix + 1;
+        }
+      }
+    }
+    return { count, longest, start, prefix, suffix };
+  });
 
   function normalizeTime(value) {
     return String(value || "").normalize("NFKC").replace(/[~至到–—]/g, "-").trim();
@@ -277,19 +295,105 @@
     return { ...group, options: [...slots.values()] };
   }
 
-  function* classCombinations(options, index = 0) {
-    if (index === options.length) {
-      yield [];
-      return;
-    }
-    for (const course of options[index].classes) {
-      for (const rest of classCombinations(options, index + 1)) {
-        yield [course, ...rest];
+  function* classCombinations(options, spread) {
+    const classes = options.map(option => option.classes);
+    const positions = classes.map(() => 0);
+    const order = classes.map((_, i) => i).reverse();
+    // In a short submenu, rotate all courses with the largest class list.
+    // For a fixed leading digit this only permutes each other list, so the
+    // counter still visits every combination exactly once. The flat API
+    // keeps its original rightmost-first order without rotation.
+    if (spread) order.sort((a, b) => classes[b].length - classes[a].length);
+    do {
+      const offset = spread ? positions[order[0]] : 0;
+      yield classes.map((choices, i) => {
+        const position = i === order[0] ? positions[i] : positions[i] + offset;
+        return choices[position % choices.length];
+      });
+      for (const i of order) {
+        if (++positions[i] < classes[i].length) break;
+        positions[i] = 0;
       }
+    } while (positions.some(Boolean));
+  }
+
+  function* expandCandidates(candidates, spread = false) {
+    for (const { options, metrics, skippedCourses } of candidates) {
+      const sorted = [...options].sort((a, b) => compareSessions(a.sessions[0], b.sessions[0]));
+      for (const courses of classCombinations(sorted, spread)) yield { courses, metrics, skippedCourses };
     }
   }
 
+  function addPlan(plans, variant, strategy) {
+    const id = plans.length + 1;
+    const { metrics } = variant;
+    plans.push({ id, ...variant, label: buildPlanLabel(id, metrics, strategy, metrics.score) });
+  }
+
   function generatePlans(courses, strategy = "compact", maxPlans = 8, constraints = {}) {
+    const { candidates = [], ...result } = searchCandidates(courses, strategy, constraints);
+    const limit = Math.max(1, Math.floor(maxPlans) || 1);
+    for (const variant of expandCandidates(candidates)) {
+      addPlan(result.plans, variant, strategy);
+      if (result.plans.length === limit) break;
+    }
+    return result;
+  }
+
+  // Visit distinct course selections in rank order before returning more
+  // teachers for any one selection. Never materialize a Cartesian product.
+  function* layoutVariants(layout) {
+    const selections = new Map();
+    for (const candidate of layout) {
+      if (!selections.has(candidate.names)) selections.set(candidate.names, []);
+      selections.get(candidate.names).push(candidate);
+    }
+    let streams = [...selections.values()].map(selection => expandCandidates(selection, true));
+    while (streams.length) {
+      const remaining = [];
+      for (const stream of streams) {
+        const next = stream.next();
+        if (!next.done) {
+          yield next.value;
+          remaining.push(stream);
+        }
+      }
+      streams = remaining;
+    }
+  }
+
+  function generateLayouts(courses, strategy = "compact", maxLayouts = 8, constraints = {}, maxVariants = 24) {
+    const { candidates = [], ...result } = searchCandidates(courses, strategy, constraints);
+    const layoutLimit = Math.max(1, Math.floor(maxLayouts) || 1);
+    const variantLimit = Number.isFinite(maxVariants) ? Math.max(1, Math.floor(maxVariants)) : 24;
+    const layouts = new Map();
+    for (const candidate of candidates) {
+      // Occupancy holds one week mask per weekday and period. Sort the
+      // entries so course order, split meetings and teacher names don't
+      // affect grouping. A single week difference still changes the key.
+      const key = JSON.stringify([...candidate.occupancy].sort());
+      if (!layouts.has(key)) {
+        if (layouts.size === layoutLimit) continue;
+        layouts.set(key, []);
+      }
+      layouts.get(key).push(candidate);
+    }
+    for (const [layoutIndex, layout] of [...layouts.values()].entries()) {
+      const start = result.plans.length;
+      for (const variant of layoutVariants(layout)) {
+        const variantIndex = result.plans.length - start;
+        // Read one extra variant to distinguish an exact fit from truncation.
+        if (variantIndex === variantLimit) {
+          for (let i = start; i < result.plans.length; i++) result.plans[i].truncated = true;
+          break;
+        }
+        addPlan(result.plans, { ...variant, layoutIndex, variantIndex, truncated: false }, strategy);
+      }
+    }
+    return result;
+  }
+
+  function searchCandidates(courses, strategy, constraints) {
     const prepared = prepareCourseGroups(courses);
     const totalGroups = prepared.groups.length + prepared.skipped.length;
     const result = { plans: [], skipped: prepared.skipped, groupCount: totalGroups, constraints };
@@ -313,6 +417,8 @@
     if (!groups.length) return fail("没有可排课的教学班，请检查上课时间。");
     const unknown = groups.find((group) => group.required && !group.options.length);
     if (unknown) return fail(`必排课程「${unknown.courseName}」缺少有效学分，请核对学分或取消学分限制。`);
+    const timeError = prepareTimeLimits(groups, limits);
+    if (timeError) return fail(timeError);
 
     // Suffix bounds ignore clashes, so they only discard impossible totals.
     // Alternatives within one course contribute at most one class's credits.
@@ -329,7 +435,8 @@
     if (mandatoryCredits > limits.maxCredits) return fail(`必排课程至少需要 ${mandatoryCredits} 学分，请提高最高学分或减少必排课。`);
     if (availableCredits < limits.minCredits) return fail(`候选课程最多 ${availableCredits} 学分，请加入更多课程或降低最低学分。`);
 
-    let states = [{ selected: [], skippedCourseNames: [], occupancy: new Map(), credits: 0, metrics: null }];
+    let states = [{ selected: [], skippedCourseNames: [], occupancy: new Map(), credits: 0, metrics: null,
+      weeks: new Uint8Array(limits.weekCount), dayMask: 0 }];
     for (const group of groups) {
       const canFinish = (credits) =>
         (min === undefined || addCredits(credits, group.maxRemaining) >= min)
@@ -347,7 +454,10 @@
           next.push(addOption(state, option, credits));
         }
       }
-      states = pruneStates(next, strategy, limits);
+      // Once the last course that could fill a requested slot is past,
+      // discard partial paths missing that slot before they fill the beam.
+      const viable = group.due.length ? next.filter(state => covers(state, group.due)) : next;
+      states = pruneStates(viable, strategy, limits);
       if (!states.length) break;
     }
 
@@ -356,27 +466,90 @@
       const score = scorePlan(metrics, totalGroups, availableCredits);
       return {
         options: state.selected,
+        occupancy: state.occupancy,
         names: state.selected.map((item) => item.course.courseName).join("|"),
         skippedCourses: [...new Set([...prepared.skipped, ...state.skippedCourseNames])],
-        metrics: { ...metrics, totalGroups, score }
+        metrics: { ...metrics, ...describeWeeks(state), totalGroups, score }
       };
     });
     // Rank before truncating, so asking for one plan returns the top result.
     candidates.sort((left, right) => comparePlans(left, right, strategy));
-    const plans = result.plans;
-    const limit = Math.max(1, Math.floor(maxPlans) || 1);
-    for (const { options, metrics, skippedCourses } of candidates) {
-      const sorted = [...options].sort((a, b) => compareSessions(a.sessions[0], b.sessions[0]));
-      for (const courses of classCombinations(sorted)) {
-        const id = plans.length + 1;
-        plans.push({ id, courses, skippedCourses, metrics, label: buildPlanLabel(id, metrics, strategy, metrics.score) });
-        if (plans.length === limit) break;
+    if (candidates.length) return { ...result, candidates };
+    return fail(explainRequiredConflict(groups, limits) || (limits.targets.length
+      ? "无法同时满足指定的有课时段、学分和其他要求，请调整时间表或更换教学班。"
+      : "未找到符合要求的方案，请检查必排课、学分和时间限制。"));
+  }
+
+  function covers(state, targets) {
+    return targets.every(target => typeof target === "number"
+      ? state.dayMask & (1 << (target - 1)) : state.occupancy.has(target));
+  }
+
+  function targetLabel(target) {
+    const [day, section] = String(target).split(":");
+    return DAY_LABELS[day] + (section ? `第 ${section} 节` : "");
+  }
+
+  function prepareTimeLimits(groups, limits) {
+    for (const key of ["requiredDays", "freeDays", "requiredSlots", "freeSlots"]) {
+      const entries = limits[key] ?? [];
+      if (!Array.isArray(entries) || !entries.every(value => key.endsWith("Days")
+        ? Number.isInteger(value) && value >= 1 && value <= 7
+        : typeof value === "string" && /^[1-7]:([1-9]|[12]\d|30)$/.test(value))) return "请检查指定的星期和节次。";
+      limits[key] = [...new Set(entries)];
+    }
+    limits.targets = [...limits.requiredDays, ...limits.requiredSlots];
+    limits.extraWeeks = Number(limits.extraWeeks ?? 0);
+    if (!Number.isInteger(limits.extraWeeks) || limits.extraWeeks < 0 || limits.extraWeeks > 30) return "请检查允许超限的周数。";
+    for (const target of limits.targets) {
+      if (limits.freeDays.includes(Number(String(target)[0])) || limits.freeSlots.includes(target)) {
+        return `${targetLabel(target)}同时要求有课和无课，请调整指定时间。`;
       }
-      if (plans.length === limit) break;
     }
 
-    if (plans.length) return result;
-    return fail(explainRequiredConflict(groups, limits) || "未找到符合要求的方案，请检查必排课、学分和时间限制。");
+    // Weekless classes are recurring. Use a 17-week reference term for
+    // those, extended by any later explicit weeks in the actual timetable.
+    let weekCount = 0;
+    for (const group of groups) {
+      for (const option of group.options) {
+        for (const { weekMask } of option.sessions) {
+          const recurring = weekMask === DEFAULT_WEEK_MASK || weekMask === ODD_WEEKS || weekMask === EVEN_WEEKS;
+          weekCount = Math.max(weekCount, recurring ? 17 : 32 - Math.clz32(weekMask));
+        }
+      }
+    }
+    limits.weekCount = weekCount;
+    const lastChance = new Map();
+    for (const group of groups) {
+      group.due = [];
+      group.options = group.options.filter(option => {
+        option.weeks = new Uint8Array(weekCount);
+        const slots = new Set();
+        option.dayMask = 0;
+        for (const { day, start, end, weekMask } of option.sessions) {
+          if (limits.freeDays.includes(day)) return false;
+          const bit = 1 << (day - 1);
+          option.dayMask |= bit;
+          for (let w = 0; w < weekCount; w++) if (weekMask & (1 << w)) option.weeks[w] |= bit;
+          for (let s = start; s <= end; s++) {
+            const slot = day + ":" + s;
+            if (limits.freeSlots.includes(slot)) return false;
+            slots.add(slot);
+          }
+        }
+        if (!isOptionAllowed({}, option, limits)) return false;
+        for (const target of limits.targets) {
+          if (typeof target === "number" ? option.dayMask & (1 << (target - 1)) : slots.has(target)) lastChance.set(target, group);
+        }
+        return true;
+      });
+      if (group.required && !group.options.length) return `必排课《${group.courseName}》与上课天数或时段要求不符，请调整时间限制。`;
+    }
+    for (const target of limits.targets) {
+      if (!lastChance.has(target)) return `${targetLabel(target)}要求有课，但没有可用的教学班，请调整指定时间或增加候选。`;
+      lastChance.get(target).due.push(target);
+    }
+    return "";
   }
 
   // Only name a pair when every eligible combination clashes, including
@@ -412,16 +585,11 @@
       return false;
     }
     const maxDays = Number(constraints.maxDays || 0);
-    if (maxDays > 0) {
-      const days = new Set();
-      for (const key of state.occupancy.keys()) {
-        days.add(Number(String(key).split(":")[0]));
-      }
-      for (const session of sessions) {
-        days.add(session.day);
-      }
-      if (days.size > maxDays) {
-        return false;
+    if (maxDays > 0 && WEEK_PATTERNS[(state.dayMask || 0) | option.dayMask].count > maxDays) {
+      let extra = 0;
+      for (let w = 0; w < option.weeks.length; w++) {
+        const pattern = (state.weeks?.[w] || 0) | option.weeks[w];
+        if (WEEK_PATTERNS[pattern].count > maxDays && ++extra > constraints.extraWeeks) return false;
       }
     }
     return true;
@@ -441,6 +609,8 @@
 
   function addOption(state, option, credits) {
     const occupancy = new Map(state.occupancy);
+    const weeks = state.weeks.slice();
+    for (let w = 0; w < weeks.length; w++) weeks[w] |= option.weeks[w];
     for (const session of option.sessions) {
       for (let section = session.start; section <= session.end; section += 1) {
         const key = `${session.day}:${section}`;
@@ -452,6 +622,8 @@
       skippedCourseNames: state.skippedCourseNames,
       credits,
       occupancy,
+      weeks,
+      dayMask: state.dayMask | option.dayMask,
       metrics: null
     };
   }
@@ -489,6 +661,7 @@
 
   function meetsFinalConstraints(state, constraints) {
     if (!state.selected.length || state.credits < constraints.minCredits || state.credits > constraints.maxCredits) return false;
+    if (!covers(state, constraints.targets)) return false;
     const metrics = measureState(state);
     return (constraints.earlyPolicy !== "require" || metrics.earlySessions > 0)
       && (constraints.eveningPolicy !== "require" || metrics.eveningSessions > 0);
@@ -526,6 +699,8 @@
     const compact = [
       -metrics.selectedCount,
       metrics.classDays,
+      metrics.averageDays,
+      -metrics.averageBreak,
       -Number(metrics.mondayAndFridayFree),
       -Number(metrics.tuesdayAndThursdayFree),
       -metrics.weekendConnectedFree,
@@ -533,6 +708,9 @@
       metrics.totalSpan,
       metrics.earlySessions
     ];
+    if (strategy === "long-break") {
+      return [-metrics.selectedCount, -metrics.averageBreak, metrics.classDays, metrics.averageDays, metrics.peakDays, ...compact.slice(4)];
+    }
     if (strategy === "no-early") {
       return [-metrics.selectedCount, metrics.earlySessions, metrics.earlySections, ...compact.slice(1)];
     }
@@ -540,7 +718,7 @@
   }
 
   function scorePlan(metrics, totalGroups, availableCredits = metrics.selectedCredits) {
-    const classDaysScore = clampScore(100 - Math.max(0, metrics.classDays - 1) * 20);
+    const classDaysScore = clampScore(100 - Math.max(0, (metrics.averageDays ?? metrics.classDays) - 1) * 20);
     const courseCountScore = totalGroups > 0 ? clampScore((metrics.selectedCount / totalGroups) * 100) : 0;
     const creditsScore = availableCredits > 0 ? clampScore((metrics.selectedCredits / availableCredits) * 100) : 0;
     const earlyComfortScore = clampScore(
@@ -569,6 +747,70 @@
 
   function clampScore(value) {
     return Math.max(0, Math.min(100, Number(value) || 0));
+  }
+
+  // Join the end of this week only to the beginning of the actual next
+  // week. Alternating schedules do not repeat across every Sunday.
+  function breakLength(weeks, w) {
+    const current = WEEK_PATTERNS[weeks[w]];
+    const next = WEEK_PATTERNS[weeks[w + 1]];
+    if (!current.suffix || !next) return current.longest;
+    return Math.max(current.longest, Math.min(7, current.suffix + next.prefix));
+  }
+
+  function weeklyStats(weeks) {
+    const histogram = new Uint8Array(8);
+    let active = 0, total = 0, peakDays = 0, classDays = 0, breaks = 0, complete = 0;
+    for (let w = 0; w < weeks.length; w++) {
+      if (!weeks[w]) continue;
+      const current = WEEK_PATTERNS[weeks[w]];
+      const count = current.count;
+      active++;
+      total += count;
+      peakDays = Math.max(peakDays, count);
+      histogram[count]++;
+      if (histogram[count] > histogram[classDays] || (histogram[count] === histogram[classDays] && count > classDays)) classDays = count;
+      // Compare complete week boundaries. A cut-off final Sunday shouldn't
+      // penalize an otherwise identical run that continues into Monday.
+      if (w + 1 < weeks.length || active === 1) {
+        breaks += breakLength(weeks, w);
+        complete++;
+      }
+    }
+    return { classDays, peakDays, averageDays: total / (active || 1), averageBreak: breaks / (complete || 1) };
+  }
+
+  function describeWeeks(state) {
+    const dayCounts = new Map();
+    const windows = new Map();
+    let first = 0, breakDays = 0, most = 0;
+    for (const [w, pattern] of state.weeks.entries()) {
+      if (!pattern) continue;
+      const count = WEEK_PATTERNS[pattern].count;
+      dayCounts.set(count, (dayCounts.get(count) || 0) | (1 << w));
+      if (count !== state.metrics.classDays) continue;
+      const { start, longest, suffix } = WEEK_PATTERNS[pattern];
+      const length = breakLength(state.weeks, w);
+      const from = length > longest ? 8 - suffix : start;
+      const key = from * 8 + length;
+      const times = (windows.get(key) || 0) + 1;
+      windows.set(key, times);
+      if (times > most || (times === most && length > breakDays)) {
+        most = times;
+        first = from;
+        breakDays = length;
+      }
+    }
+    const breakLabel = breakDays ? DAY_LABELS[first] +
+      (breakDays > 1 ? "至" + DAY_LABELS[(first + breakDays - 2) % 7 + 1] : "") : "";
+    return {
+      daysLabel: dayCountLabel(state.metrics), breakDays, breakLabel,
+      dayCounts: [...dayCounts].sort(([a], [b]) => a - b).map(([days, mask]) => ({ days, weeks: weekMaskLabel(mask) }))
+    };
+  }
+
+  function dayCountLabel(metrics) {
+    return metrics.peakDays > metrics.classDays ? metrics.classDays + "/" + metrics.peakDays : String(metrics.classDays);
   }
 
   function measureState(state) {
@@ -615,7 +857,7 @@
     const occupiedSections = [...daySections.values()].reduce((sum, sections) => sum + sections.size, 0);
     state.metrics = {
       selectedCount: state.selected.length,
-      classDays: daySections.size,
+      ...weeklyStats(state.weeks),
       freeWeekdays: 5 - weekdayDays.length,
       freeWeekdayNames: [...free].sort((a, b) => a - b).map((day) => DAY_LABELS[day]),
       mondayAndFridayFree: free.has(1) && free.has(5),
@@ -657,7 +899,7 @@
 
   function buildPlanLabel(index, metrics, strategy, score = null) {
     const early = strategy === "no-early" ? `，早课 ${metrics.earlySessions}` : "";
-    const suffix = ` · ${metrics.classDays} 天上课${early}`;
+    const suffix = ` · ${dayCountLabel(metrics)} 天上课${early}`;
     const freeDays = metrics.freeWeekdayNames?.length ? metrics.freeWeekdayNames.join("、") : "无工作日";
     const scoreText = score ? ` · 综合 ${score.total} 分` : "";
     return `方案 ${index} · 选 ${metrics.selectedCount} 门 · 无课：${freeDays}${suffix}${scoreText}`;
@@ -685,6 +927,7 @@
     courseNameKey,
     creditValue,
     courseScheduleSignature,
+    generateLayouts,
     generatePlans,
     matchesCategory,
     parseSchedule,

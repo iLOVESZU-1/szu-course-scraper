@@ -1,0 +1,70 @@
+#timeGridDialog {
+  width: 508px;
+  max-width: calc(100% - 20px);
+  max-height: calc(100% - 16px);
+  padding: 12px 15px;
+  box-shadow: 0 10px 36px #12383830;
+  --free-ink: #98382a;
+  --free-bg: #ffe9e3;
+}
+#timeGridDialog[open] { display: flex; flex-direction: column; gap: 6px }
+#timeGridDialog .time-heading { justify-content: space-between }
+#timeGridDialog h2 { font-size: 16px }
+#timeGridDialog p { margin: 0; font-size: 12px }
+#timeGridDialog .time-modes { gap: 3px; border-radius: 9px; padding: 3px; background: #eff4f3 }
+#timeGridDialog .time-modes button {
+  height: 26px;
+  padding: 0 11px;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  border-radius: 6px;
+}
+#timeGridDialog .time-modes span { font-size: 16px; line-height: 1 }
+#timeGridDialog button[data-mode=free] { color: var(--free-ink) }
+#timeGridDialog button[data-mode=required] { color: var(--green) }
+#timeGridDialog .time-modes button:hover { background: white }
+#timeGridDialog .time-modes button[aria-pressed=true] { color: white; background: var(--muted) }
+#timeGridDialog button[data-mode=free][aria-pressed=true] { background: #a74434 }
+#timeGridDialog button[data-mode=required][aria-pressed=true] { background: var(--green) }
+#timeGridDialog .time-matrix {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 31px;
+  user-select: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+#timeGridDialog .time-row {
+  display: grid;
+  grid-template-columns: 53px repeat(7, minmax(0, 1fr));
+  align-items: center;
+  gap: 3px;
+  text-align: center;
+  padding-bottom: 1px;
+}
+#timeGridDialog .time-row:first-child { position: sticky; top: 0; z-index: 1; background: white }
+#timeGridDialog .time-row:nth-child(6), #timeGridDialog .time-row:nth-child(12) { padding-top: 2px }
+#timeGridDialog .time-row button {
+  height: 24px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 0;
+  line-height: 1;
+  transition: none;
+}
+#timeGridDialog button[data-slot] { font-size: 15px; color: var(--green); background: #eef4f3 }
+#timeGridDialog button[data-section] { font-weight: 500; color: var(--muted) }
+#timeGridDialog button[data-day] { height: 27px }
+#timeGridDialog button[data-state=required] { color: #046254; background: #c8eee3 }
+#timeGridDialog button[data-state=free] { color: var(--free-ink); background: var(--free-bg) }
+#timeGridDialog .time-row button:hover { border-color: #679b94 }
+#timeGridDialog .time-row button:focus-visible { outline-offset: -2px }
+#timeGridDialog .time-actions { gap: 10px }
+#timeGridDialog [role=status] { margin-right: auto; font-size: 12px; color: var(--muted) }
+#timeGridDialog .time-actions button:not(.link) { height: 32px; min-width: 70px }
