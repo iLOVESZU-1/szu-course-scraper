@@ -160,6 +160,59 @@
     return ranges.join("、");
   }
 
+  // A mask without explicit bounds means "every week" (or odd/even
+  // weeks), not a thirty-week semester.
+  function termLength(mask) {
+    if (!mask || mask === DEFAULT_WEEK_MASK || mask === ODD_WEEKS || mask === EVEN_WEEKS) return 17;
+    return 32 - Math.clz32(mask);
+  }
+
+  function countBits(mask) {
+    let count = 0;
+    for (; mask; mask &= mask - 1) count++;
+    return count;
+  }
+
+  function attendanceLabel(weekMask, termWeeks = 17) {
+    if (!weekMask) return "";
+    const length = Math.max(termLength(weekMask), Math.min(30, termWeeks || 17));
+    const term = (1 << length) - 1;
+    const mask = weekMask & term;
+    if (!mask || mask === term) return "";
+    const count = countBits(mask);
+    if (count <= 4) return "仅 " + count + " 周";
+    if (mask === (term & ODD_WEEKS)) return "单周";
+    if (mask === (term & EVEN_WEEKS)) return "双周";
+    const first = 1 + Math.log2(mask & -mask);
+    const last = 32 - Math.clz32(mask);
+    const half = Math.ceil(length / 2);
+    if (last - first + 1 === count && count >= Math.floor(length / 2)) {
+      if (first === 1 && last <= half) return "前半学期";
+      if (last === length && first > length - half) return "后半学期";
+    }
+    return count <= half ? "仅 " + count + " 周" : "";
+  }
+
+  // Aggregate all meetings on a weekday before discounting it. Complementary
+  // halves of a term on the same weekday still require a trip every week.
+  function attendanceSummary(sessions, termWeeks = 0) {
+    let length = Number.isInteger(termWeeks) && termWeeks > 0 && termWeeks <= 30 ? termWeeks : 17;
+    const masks = new Uint32Array(7);
+    for (const { day, weekMask } of sessions) {
+      if (!Number.isInteger(day) || day < 1 || day > 7) continue;
+      masks[day - 1] |= weekMask || DEFAULT_WEEK_MASK;
+      length = Math.max(length, termLength(weekMask));
+    }
+    const term = (1 << length) - 1;
+    const weeks = new Uint8Array(length);
+    const days = Array.from(masks, (mask, index) => {
+      for (let w = 0; w < length; w++) if (mask & (1 << w)) weeks[w] |= 1 << index;
+      return { day: index + 1, count: countBits(mask & term) };
+    });
+    const { regularDays, weightedDays, peakDays } = weeklyStats(weeks);
+    return { termWeeks: length, days, regularDays, averageDays: weightedDays, peakDays };
+  }
+
   function dedupeSessions(sessions) {
     const seen = new Set();
     return sessions.filter((session) => {
@@ -436,6 +489,7 @@
     if (availableCredits < limits.minCredits) return fail(`候选课程最多 ${availableCredits} 学分，请加入更多课程或降低最低学分。`);
 
     let states = [{ selected: [], skippedCourseNames: [], occupancy: new Map(), credits: 0, metrics: null,
+      dayMode: limits.dayMode,
       weeks: new Uint8Array(limits.weekCount), dayMask: 0 }];
     for (const group of groups) {
       const canFinish = (credits) =>
@@ -499,6 +553,8 @@
       limits[key] = [...new Set(entries)];
     }
     limits.targets = [...limits.requiredDays, ...limits.requiredSlots];
+    limits.dayMode ??= "weekly";
+    if (!["weekly", "weighted", "regular"].includes(limits.dayMode)) return "请检查天数统计方式。";
     limits.extraWeeks = Number(limits.extraWeeks ?? 0);
     if (!Number.isInteger(limits.extraWeeks) || limits.extraWeeks < 0 || limits.extraWeeks > 30) return "请检查允许超限的周数。";
     for (const target of limits.targets) {
@@ -507,14 +563,13 @@
       }
     }
 
-    // Weekless classes are recurring. Use a 17-week reference term for
-    // those, extended by any later explicit weeks in the actual timetable.
-    let weekCount = 0;
+    // All candidate plans need the same denominator, even when the final
+    // selection contains only courses in the first part of the semester.
+    let weekCount = 17;
     for (const group of groups) {
       for (const option of group.options) {
         for (const { weekMask } of option.sessions) {
-          const recurring = weekMask === DEFAULT_WEEK_MASK || weekMask === ODD_WEEKS || weekMask === EVEN_WEEKS;
-          weekCount = Math.max(weekCount, recurring ? 17 : 32 - Math.clz32(weekMask));
+          weekCount = Math.max(weekCount, termLength(weekMask));
         }
       }
     }
@@ -586,6 +641,16 @@
     }
     const maxDays = Number(constraints.maxDays || 0);
     if (maxDays > 0 && WEEK_PATTERNS[(state.dayMask || 0) | option.dayMask].count > maxDays) {
+      if (constraints.dayMode === "regular") {
+        return regularDayCount(option.weeks, state.weeks) <= maxDays;
+      }
+      if (constraints.dayMode === "weighted") {
+        let visits = 0;
+        for (let w = 0; w < option.weeks.length; w++) {
+          visits += WEEK_PATTERNS[(state.weeks?.[w] || 0) | option.weeks[w]].count;
+        }
+        return visits <= maxDays * option.weeks.length;
+      }
       let extra = 0;
       for (let w = 0; w < option.weeks.length; w++) {
         const pattern = (state.weeks?.[w] || 0) | option.weeks[w];
@@ -622,6 +687,7 @@
       skippedCourseNames: state.skippedCourseNames,
       credits,
       occupancy,
+      dayMode: state.dayMode,
       weeks,
       dayMask: state.dayMask | option.dayMask,
       metrics: null
@@ -692,14 +758,20 @@
       || left.names.localeCompare(right.names, "zh-CN");
   }
 
+  function rankedDays(metrics) {
+    if (metrics.dayMode === "regular") return metrics.regularDays;
+    if (metrics.dayMode === "weighted") return metrics.weightedDays;
+    return metrics.classDays;
+  }
+
   function scoreTuple(metrics, strategy) {
     if (strategy === "max-courses") {
       return [-metrics.selectedCount];
     }
     const compact = [
       -metrics.selectedCount,
-      metrics.classDays,
-      metrics.averageDays,
+      rankedDays(metrics),
+      metrics.dayMode === "weekly" ? metrics.averageDays : metrics.weightedDays,
       -metrics.averageBreak,
       -Number(metrics.mondayAndFridayFree),
       -Number(metrics.tuesdayAndThursdayFree),
@@ -709,7 +781,7 @@
       metrics.earlySessions
     ];
     if (strategy === "long-break") {
-      return [-metrics.selectedCount, -metrics.averageBreak, metrics.classDays, metrics.averageDays, metrics.peakDays, ...compact.slice(4)];
+      return [-metrics.selectedCount, -metrics.averageBreak, compact[1], compact[2], metrics.peakDays, ...compact.slice(4)];
     }
     if (strategy === "no-early") {
       return [-metrics.selectedCount, metrics.earlySessions, metrics.earlySections, ...compact.slice(1)];
@@ -718,7 +790,8 @@
   }
 
   function scorePlan(metrics, totalGroups, availableCredits = metrics.selectedCredits) {
-    const classDaysScore = clampScore(100 - Math.max(0, (metrics.averageDays ?? metrics.classDays) - 1) * 20);
+    const days = !metrics.dayMode || metrics.dayMode === "weekly" ? metrics.averageDays ?? metrics.classDays : rankedDays(metrics);
+    const classDaysScore = clampScore(100 - Math.max(0, days - 1) * 20);
     const courseCountScore = totalGroups > 0 ? clampScore((metrics.selectedCount / totalGroups) * 100) : 0;
     const creditsScore = availableCredits > 0 ? clampScore((metrics.selectedCredits / availableCredits) * 100) : 0;
     const earlyComfortScore = clampScore(
@@ -751,15 +824,31 @@
 
   // Join the end of this week only to the beginning of the actual next
   // week. Alternating schedules do not repeat across every Sunday.
-  function breakLength(weeks, w) {
+  function breakLength(weeks, w, lastWeek) {
     const current = WEEK_PATTERNS[weeks[w]];
     const next = WEEK_PATTERNS[weeks[w + 1]];
-    if (!current.suffix || !next) return current.longest;
+    if (w >= lastWeek || !current.suffix || !next) return current.longest;
     return Math.max(current.longest, Math.min(7, current.suffix + next.prefix));
+  }
+
+  function regularDayCount(weeks, other) {
+    const threshold = Math.ceil(weeks.length / 2);
+    const counts = new Uint8Array(7);
+    let regular = 0;
+    for (let w = 0; w < weeks.length; w++) {
+      for (let mask = weeks[w] | (other?.[w] || 0); mask; mask &= mask - 1) {
+        const day = 31 - Math.clz32(mask & -mask);
+        if (++counts[day] === threshold + 1) regular++;
+      }
+    }
+    return regular;
   }
 
   function weeklyStats(weeks) {
     const histogram = new Uint8Array(8);
+    // Blank weeks after teaching ends count towards the semester average,
+    // but must not make the final weekend look like a recurring long break.
+    const lastWeek = weeks.findLastIndex(Boolean);
     let active = 0, total = 0, peakDays = 0, classDays = 0, breaks = 0, complete = 0;
     for (let w = 0; w < weeks.length; w++) {
       if (!weeks[w]) continue;
@@ -772,17 +861,19 @@
       if (histogram[count] > histogram[classDays] || (histogram[count] === histogram[classDays] && count > classDays)) classDays = count;
       // Compare complete week boundaries. A cut-off final Sunday shouldn't
       // penalize an otherwise identical run that continues into Monday.
-      if (w + 1 < weeks.length || active === 1) {
-        breaks += breakLength(weeks, w);
+      if (w < lastWeek || active === 1) {
+        breaks += breakLength(weeks, w, lastWeek);
         complete++;
       }
     }
-    return { classDays, peakDays, averageDays: total / (active || 1), averageBreak: breaks / (complete || 1) };
+    return { classDays, peakDays, averageDays: total / (active || 1), averageBreak: breaks / (complete || 1),
+      termWeeks: weeks.length, regularDays: regularDayCount(weeks), weightedDays: total / weeks.length };
   }
 
   function describeWeeks(state) {
     const dayCounts = new Map();
     const windows = new Map();
+    const lastWeek = state.weeks.findLastIndex(Boolean);
     let first = 0, breakDays = 0, most = 0;
     for (const [w, pattern] of state.weeks.entries()) {
       if (!pattern) continue;
@@ -790,7 +881,7 @@
       dayCounts.set(count, (dayCounts.get(count) || 0) | (1 << w));
       if (count !== state.metrics.classDays) continue;
       const { start, longest, suffix } = WEEK_PATTERNS[pattern];
-      const length = breakLength(state.weeks, w);
+      const length = breakLength(state.weeks, w, lastWeek);
       const from = length > longest ? 8 - suffix : start;
       const key = from * 8 + length;
       const times = (windows.get(key) || 0) + 1;
@@ -810,6 +901,8 @@
   }
 
   function dayCountLabel(metrics) {
+    if (metrics.dayMode === "regular") return "常规日 " + metrics.regularDays;
+    if (metrics.dayMode === "weighted") return "周均 " + Number(metrics.weightedDays.toFixed(2));
     return metrics.peakDays > metrics.classDays ? metrics.classDays + "/" + metrics.peakDays : String(metrics.classDays);
   }
 
@@ -857,6 +950,7 @@
     const occupiedSections = [...daySections.values()].reduce((sum, sections) => sum + sections.size, 0);
     state.metrics = {
       selectedCount: state.selected.length,
+      dayMode: state.dayMode,
       ...weeklyStats(state.weeks),
       freeWeekdays: 5 - weekdayDays.length,
       freeWeekdayNames: [...free].sort((a, b) => a - b).map((day) => DAY_LABELS[day]),
@@ -923,6 +1017,8 @@
   }
 
   const api = {
+    attendanceLabel,
+    attendanceSummary,
     compactTime,
     courseNameKey,
     creditValue,

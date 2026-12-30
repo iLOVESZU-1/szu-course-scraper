@@ -80,6 +80,12 @@ main > section, #groupPicker { display: flex; flex-direction: column; height: 10
 .planner-controls select, .planner-controls button { padding: 0 8px }
 #editTimeGrid { color: var(--green); border-color: #99c7bf }
 #editTimeGrid.active { background: var(--soft); border-color: #69aa9c }
+.day-settings { margin-top: 7px; color: var(--muted); font-size: 12px }
+.day-settings label { font-weight: 600; color: var(--ink) }
+#dayMode { height: 27px; padding: 0 7px; color: var(--green); background: var(--surface) }
+#dayModeHint { flex: 1; line-height: 1.35 }
+#advancedOptions:has(#extraWeeksField[hidden]) { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+.term-tag { display: inline-block; margin: 0 0 0 5px; background: #f1ecfd; color: #62478e; border-radius: 4px; font-size: 11px; padding: 0 4px }
 #filterOptions { grid-template-columns: repeat(3, minmax(0, 1fr)) }
 #advancedOptions { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 7px 9px; margin-top: 8px }
 #expandAdvanced { width: 100%; justify-content: space-between; background: var(--surface); padding: 0 10px; margin-top: 6px; height: 28px; color: var(--muted) }

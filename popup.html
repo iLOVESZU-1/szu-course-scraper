@@ -127,9 +127,18 @@
         <button id="editTimeGrid" aria-haspopup="dialog" aria-controls="timeGridDialog" disabled>指定时间</button>
         <button id="generatePlans" class="primary" disabled>生成方案</button>
       </div>
+      <div class="line day-settings">
+        <label for="dayMode">天数统计</label>
+        <select id="dayMode" aria-describedby="dayModeHint">
+          <option value="weekly">逐周统计</option>
+          <option value="weighted">按周折算</option>
+          <option value="regular">只算常规日</option>
+        </select>
+        <span id="dayModeHint">每周单独计算，短课按实际到课日计入</span>
+      </div>
       <button class="link" id="expandAdvanced" aria-controls="advancedOptions" aria-expanded="false" hidden></button>
       <div id="advancedOptions" class="settings" hidden>
-        <label>每周上课天数
+        <label><span id="dayLimitLabel">每周上课天数</span>
           <select id="maxDaysSelect"><option value="0">不限</option>
             <option value="1">最多 1 天</option><option value="2">最多 2 天</option>
             <option value="3">最多 3 天</option><option value="4">最多 4 天</option>
@@ -137,7 +146,7 @@
             <option value="7">最多 7 天</option>
           </select>
         </label>
-        <label title="本学期允许超过每周上课天数的周数，仍须满足指定时间">允许超限
+        <label id="extraWeeksField" title="本学期允许超过每周上课天数的周数，仍须满足指定时间">允许超限
           <select id="extraWeeks" disabled><option value="0">严格限制</option>
             <option value="1">最多 1 周</option><option value="2">最多 2 周</option>
             <option value="3">最多 3 周</option><option value="4">最多 4 周</option>

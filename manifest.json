@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "深大排课助手 · Course Scraper",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "读取深大课程，指定时段和学分，优先连休，比较班级组合。按课表定位目标班，逐班确认选课或监测余位，可选有位时点击一次。",
   "permissions": ["activeTab", "storage", "scripting"],
   "icons": {

@@ -233,7 +233,7 @@ els.showCalendar.addEventListener("click", async () => {
     return;
   }
   try {
-    const response = await sendToActiveTab("SHOW_CALENDAR", { courses: buildCalendarCourses(courses) });
+    const response = await sendToActiveTab("SHOW_CALENDAR", calendarPayload(courses));
     if (!response?.ok) {
       throw new Error(response?.error || "无法生成网页课程表");
     }
@@ -321,7 +321,7 @@ els.expandAdvanced.addEventListener("click", () => {
   els.expandAdvanced.setAttribute("aria-expanded", String(!els.advancedOptions.hidden));
 });
 
-for (const input of [els.planningMode, els.strategySelect, els.maxDaysSelect, els.extraWeeks, els.earlyPolicySelect, els.eveningPolicySelect]) {
+for (const input of [els.planningMode, els.strategySelect, els.dayMode, els.maxDaysSelect, els.extraWeeks, els.earlyPolicySelect, els.eveningPolicySelect]) {
   input.addEventListener("change", () => {
     togglePlanningMode();
     if (state.planResult) {
@@ -688,6 +688,7 @@ async function clearAllCourseCache() {
   loadRules();
   els.planningMode.value = "simple";
   els.strategySelect.value = "compact";
+  els.dayMode.value = "weekly";
   els.maxDaysSelect.value = "0";
   els.extraWeeks.value = "0";
   state.timeRules = {};
@@ -861,31 +862,47 @@ function generateSchedulePlans() {
 function getScheduleConstraints() {
   const { minCredits, maxCredits } = readCreditBounds();
   const basic = { minCredits, maxCredits, requiredCourseNames: requirements().map(rule => rule.name), ...state.timeRules };
+  if (els.dayMode.value !== "weekly") basic.dayMode = els.dayMode.value;
   if (els.planningMode.value !== "advanced") return basic;
   return {
     ...basic,
     maxDays: Number(els.maxDaysSelect.value || 0),
-    extraWeeks: Number(els.maxDaysSelect.value) ? Number(els.extraWeeks.value) : 0,
+    extraWeeks: els.dayMode.value === "weekly" && Number(els.maxDaysSelect.value) ? Number(els.extraWeeks.value) : 0,
     earlyPolicy: els.earlyPolicySelect.value,
     eveningPolicy: els.eveningPolicySelect.value
   };
 }
 
+function showDayHint(termWeeks = 17) {
+  const half = Math.ceil(termWeeks / 2);
+  els.dayModeHint.textContent = {
+    weekly: "每周单独计算，短课按实际到课日计入",
+    weighted: `只上 ${half} 周算 ${half}/${termWeeks} 天，同一天多门课只计一次`,
+    regular: `同一星期几有课至少 ${half + 1}/${termWeeks} 周，才计为常规日`
+  }[els.dayMode.value];
+}
+
 function togglePlanningMode(collapse = false) {
   const advanced = els.planningMode.value === "advanced";
+  const mode = els.dayMode.value;
+  const weekly = mode === "weekly";
+  const label = { weekly: "每周", weighted: "周均", regular: "常规日" }[mode];
+  els.dayLimitLabel.textContent = label + "上课天数";
+  els.extraWeeksField.hidden = !weekly;
+  showDayHint(state.planResult?.plans[state.activePlanIndex]?.metrics.termWeeks ?? state.termWeeks);
   els.advancedOptions.hidden = !advanced || collapse;
   els.expandAdvanced.hidden = !advanced || !collapse;
   els.expandAdvanced.setAttribute("aria-expanded", String(advanced && !collapse));
   if (advanced && collapse) {
     const limits = [
-      Number(els.maxDaysSelect.value) ? "每周最多 " + els.maxDaysSelect.value + " 天" : "天数不限",
-      Number(els.maxDaysSelect.value) && Number(els.extraWeeks.value) ? "允许超限 " + els.extraWeeks.value + " 周" : "",
+      Number(els.maxDaysSelect.value) ? label + "最多 " + els.maxDaysSelect.value + " 天" : "天数不限",
+      weekly && Number(els.maxDaysSelect.value) && Number(els.extraWeeks.value) ? "允许超限 " + els.extraWeeks.value + " 周" : "",
       els.earlyPolicySelect.value === "allow" ? "早课不限" : els.earlyPolicySelect.selectedOptions[0].textContent,
       els.eveningPolicySelect.value === "allow" ? "晚课不限" : els.eveningPolicySelect.selectedOptions[0].textContent
     ];
     els.expandAdvanced.textContent = limits.filter(Boolean).join(" · ");
   }
-  els.extraWeeks.disabled = state.busy || !Number(els.maxDaysSelect.value);
+  els.extraWeeks.disabled = state.busy || !weekly || !Number(els.maxDaysSelect.value);
 }
 
 function planStatus(verb, plans) {
@@ -945,7 +962,7 @@ function populatePlanSelect(plans) {
     const label = ["布局 " + (plan.layoutIndex + 1), headline, layoutDifference(layout, layouts),
       count + (plan.truncated ? "+" : "") + " 组"].filter(Boolean).join(" · ");
     const option = new Option(label, String(plan.layoutIndex));
-    option.title = "常规周 / 最忙周上课天数 · " + label;
+    option.title = (els.dayMode.value === "weekly" ? "常规周 / 最忙周上课天数 · " : "") + label;
     els.planSelect.append(option);
   }
   els.planSelect.disabled = false;
@@ -987,7 +1004,8 @@ function showPlan(index, restoring = false) {
   persistPlanSession();
   if (!restoring) refreshCalendarPreview();
   const m = plan.metrics;
-  const days = m.peakDays > m.classDays ? `常规 ${m.classDays} 天，最忙 ${m.peakDays} 天` : `常规每周 ${m.classDays} 天`;
+  const days = els.dayMode.value !== "weekly" ? `${m.daysLabel} 天，最忙 ${m.peakDays} 天`
+    : m.peakDays > m.classDays ? `常规周 ${m.classDays} 天，最忙 ${m.peakDays} 天` : `常规每周 ${m.classDays} 天`;
   const missed = plan.skippedCourses?.length ? ` · 未排入 ${plan.skippedCourses.length} 门` : "";
   const details = document.createElement("details");
   const summary = document.createElement("summary");
@@ -995,7 +1013,16 @@ function showPlan(index, restoring = false) {
   const score = m.score;
   const weeks = document.createElement("div");
   weeks.textContent = m.dayCounts.map(entry => entry.days + " 天（" + entry.weeks + "）").join(" · ");
-  details.append(summary, weeks);
+  const coverage = CourseScheduler.attendanceSummary(plan.courses.flatMap(sessionsFor), m.termWeeks);
+  const partialDays = coverage.days.filter(d => d.count && d.count < coverage.termWeeks);
+  details.append(summary);
+  if (partialDays.length) {
+    const partial = document.createElement("div");
+    partial.textContent = ["常规日 " + coverage.regularDays + " 天", "周均 " + Number(coverage.averageDays.toFixed(2)) + " 天",
+      ...partialDays.map(d => "周" + " 一二三四五六日"[d.day] + " " + d.count + "/" + coverage.termWeeks + " 周")].join(" · ");
+    details.append(partial);
+  }
+  details.append(weeks);
   details.append(`天数 ${score.classDays} · 课程 ${score.courseCount} · 学分 ${score.credits} · 早课 ${score.earlyComfort} · 晚课 ${score.evening} · 密度 ${score.density}`);
   if (missed) {
     const skipped = document.createElement("div");
@@ -1068,11 +1095,16 @@ function buildCalendarCourses(courses) {
   })));
 }
 
+function calendarPayload(courses) {
+  return { courses: buildCalendarCourses(courses), dayMode: els.dayMode.value,
+    termWeeks: state.planResult?.plans[state.activePlanIndex]?.metrics.termWeeks };
+}
+
 // The preview may outlive the popup. Only update an existing panel, never reopen a closed one.
 function refreshCalendarPreview() {
   if (state.activePlanIndex >= 0) {
     postMessageToActiveTab({ source: POPUP_SOURCE, type: "UPDATE_CALENDAR",
-      payload: { courses: buildCalendarCourses(getVisibleCourses()) } }).catch(() => {});
+      payload: calendarPayload(getVisibleCourses()) }).catch(() => {});
   }
 }
 
@@ -1129,8 +1161,7 @@ function teacherLabel(course) {
   return course.classNumber && !teacher.startsWith("[") ? `[${course.classNumber}] ${teacher}` : teacher;
 }
 
-function timeLabel(course) {
-  const sessions = sessionsFor(course);
+function timeLabel(course, sessions = sessionsFor(course)) {
   if (!sessions.length) return course.time || "时间待定";
   return sessions.map((session) => {
     const range = session.start === session.end ? session.start : `${session.start}–${session.end}`;
@@ -1140,6 +1171,11 @@ function timeLabel(course) {
 
 function renderRows(courses) {
   els.courseRows.textContent = "";
+  const schedules = new Map(courses.map(course => [course, sessionsFor(course)]));
+  const termWeeks = state.planResult?.plans[state.activePlanIndex]?.metrics.termWeeks
+    || CourseScheduler.attendanceSummary([...schedules.values()].flat()).termWeeks;
+  state.termWeeks = termWeeks;
+  showDayHint(termWeeks);
   if (!courses.length) {
     const cell = els.courseRows.insertRow().insertCell();
     cell.colSpan = 4;
@@ -1151,6 +1187,10 @@ function renderRows(courses) {
     const row = els.courseRows.insertRow();
     const name = row.insertCell();
     name.textContent = course.courseName || "未命名课程";
+    const sessions = schedules.get(course);
+    const mask = sessions.reduce((combined, session) => combined | session.weekMask, 0);
+    const tag = CourseScheduler.attendanceLabel(mask, termWeeks);
+    if (tag) name.append(ruleElement("span", "term-tag", tag));
     const rule = state.rules.get(ruleKey(course.courseName));
     if (rule?.mode === "required") name.prepend(ruleElement("span", "rule-marker", rule.pin ? "指定" : "必排"));
     const teacher = document.createElement("span");
@@ -1159,7 +1199,7 @@ function renderRows(courses) {
     name.append(teacher);
     name.title = [course.courseNumber, course.courseCategory, course.courseNature].filter(Boolean).join(" · ");
     const time = row.insertCell();
-    time.textContent = timeLabel(course);
+    time.textContent = timeLabel(course, sessions);
     time.title = course.time || "";
     row.insertCell().textContent = course.credits === 0 ? "0" : course.credits || "—";
     const button = document.createElement("button");
@@ -1253,7 +1293,7 @@ function setBusy(isBusy) {
   const problem = updateRuleSummary(candidates);
   for (const element of [els.crawlPageLimit, els.crawlDelaySeconds, els.crawlCourseRegex, els.autoToggle,
     els.scanCourseGroups, els.scanAllPages, els.clearAllCache, els.clearGroupCache, els.selectAllGroups,
-    els.clearAllGroups, els.strategySelect, els.planningMode, els.maxDaysSelect, els.earlyPolicySelect,
+    els.clearAllGroups, els.strategySelect, els.planningMode, els.dayMode, els.maxDaysSelect, els.earlyPolicySelect,
     els.eveningPolicySelect, ...categoryFilters.map((filter) => filter.element),
     els.minCredits, els.maxCredits, els.addCourse,
     ...document.querySelectorAll("#groupList input, .delete-course, #ruleList button")]) {
@@ -1266,7 +1306,7 @@ function setBusy(isBusy) {
   els.showEnrollment.disabled = blocked || !planned;
   els.planSelect.disabled = els.downloadAllPlans.disabled = blocked || !state.planResult?.plans?.length;
   els.variantSelect.disabled = blocked || !planned || els.variantRow.hidden;
-  els.extraWeeks.disabled = blocked || !Number(els.maxDaysSelect.value);
+  els.extraWeeks.disabled = blocked || els.dayMode.value !== "weekly" || !Number(els.maxDaysSelect.value);
   els.expandAdvanced.disabled = blocked;
   els.editTimeGrid.disabled = blocked;
   setExportEnabled(!blocked && candidates.length > 0);
@@ -1379,6 +1419,7 @@ function getPlanPreferences() {
   return {
     planningMode: els.planningMode.value,
     strategy: els.strategySelect.value,
+    dayMode: els.dayMode.value,
     maxDays: els.maxDaysSelect.value,
     extraWeeks: els.extraWeeks.value,
     timeRules: state.timeRules,
@@ -1394,7 +1435,7 @@ function restorePlanSession(saved) {
   document.querySelector(`input[name="exportMode"][value="${state.exportMode}"]`).checked = true;
   // The 0.10 layout schema is unchanged. Retain the user's chosen section
   // combination across this upgrade when every course key still matches.
-  if (!Array.isArray(saved.planResult?.plans) || ![chrome.runtime.getManifest().version, "0.10.0"].includes(saved.version)
+  if (!Array.isArray(saved.planResult?.plans) || ![chrome.runtime.getManifest().version, "0.11.0", "0.10.0"].includes(saved.version)
     || !saved.planResult.plans.every(plan => Number.isInteger(plan?.layoutIndex) && Number.isInteger(plan.variantIndex)
       && Array.isArray(plan.metrics?.dayCounts) && Array.isArray(plan.courseKeys))
     || saved.resultScrapedAt !== (state.result?.scrapedAt || "")
@@ -1431,6 +1472,7 @@ function applyPlanPreferences(preferences = {}) {
   };
   setSelectValue(els.planningMode, preferences.planningMode);
   setSelectValue(els.strategySelect, preferences.strategy);
+  setSelectValue(els.dayMode, preferences.dayMode);
   setSelectValue(els.maxDaysSelect, preferences.maxDays);
   setSelectValue(els.extraWeeks, preferences.extraWeeks);
   state.timeRules = preferences.timeRules || {};

@@ -474,6 +474,47 @@ test("equivalent times get a second selector, different layouts and preview rema
   assert.match(reopened.el("courseRows").textContent, /乙老师/);
 });
 
+test("day counting modes label partial terms, carry over into the calendar and preserve each weekly limit", async t => {
+  const store = {};
+  const regular = ["一","二","三"].map(day => ({
+    courseName: "课程" + day, time: "1-17周 周" + day + " 1-2节"
+  }));
+  saveResult(store, resultFor([...regular, { courseName: "形势与政策", time: "9-17周 周四 11-12节" },
+    { courseName: "心理健康", time: "8、13周 周日 11-12节" }]));
+  const popup = await openPopup(t, { store });
+  assert.equal(popup.el("dayMode").value, "weekly");
+  changeSelect(popup, "planningMode", "advanced");
+  changeSelect(popup, "maxDaysSelect", "4");
+  changeSelect(popup, "extraWeeks", "2");
+  changeSelect(popup, "dayMode", "weighted");
+  assert.equal(popup.el("extraWeeks").disabled, true);
+  assert.match(popup.el("dayModeHint").textContent, /9\/17/);
+  await generateFromPopup(popup);
+  assert.match(popup.el("planSelect").selectedOptions[0].textContent, /周均 3\.65 天/);
+  assert.match(popup.el("courseRows").textContent, /形势与政策后半学期/);
+  assert.match(popup.el("courseRows").textContent, /心理健康仅 2 周/);
+  assert.match(popup.el("planMeta").textContent, /最忙 5 天/);
+  assert.match(popup.el("planMeta").textContent, /周四 9\/17 周 · 周日 2\/17 周/);
+  const saved = store["courseScraper:plans:bkxk.szu.edu.cn"];
+  assert.equal(saved.planResult.constraints.extraWeeks, 0);
+  const again = await openPopup(t, { store });
+  assert.equal(again.el("dayMode").value, "weighted");
+  again.el("showCalendar").click();
+  await settle();
+  const preview = again.messages.find(m => m.type === "SHOW_CALENDAR").payload;
+  assert.equal(preview.dayMode, "weighted");
+  assert.equal(preview.termWeeks, 17);
+  assert.equal(preview.courses.length, 5);
+  changeSelect(again, "dayMode", "regular");
+  changeSelect(again, "maxDaysSelect", "3");
+  await generateFromPopup(again);
+  assert.match(again.el("planSelect").selectedOptions[0].textContent, /常规日 3 天/);
+  assert.equal(again.el("countLabel").textContent, "5");
+  changeSelect(again, "dayMode", "weekly");
+  assert.equal(again.el("extraWeeks").disabled, false);
+  assert.equal(again.el("extraWeeks").value, "2");
+});
+
 test("enrollment opens only the selected timetable, even after upgrading, and never starts automatically", async t => {
   const store = {};
   const courses = ["01", "02"].map((classNumber, i) => ({

@@ -100,6 +100,54 @@ test("calendar keeps the selected week when changing plans and stays closed afte
   assert.equal(document.getElementById("course-scraper-calendar"), null);
 });
 
+test("calendar shows partial-term cards, weekday coverage and actual attendance for individual weeks", async t => {
+  const { window, send, root } = await calendar(t);
+  const courses = [
+    ["甲", "1-17周 星期一 3-4节"], ["乙", "1-17周 星期二 3-4节"], ["丙", "1-17周 星期三 3-4节"],
+    ["形势与政策", "9-17周 星期四 11-12节"], ["大学生心理健康", "8周、13周 星期日 11-12节"],
+    ["同日另一节课", "13周 星期日 7-8节"]
+  ].map(([courseName, time]) => ({ courseName, ...window.CourseScheduler.parseSchedule(time)[0] }));
+  const summary = root.querySelector(".summary");
+  const coverage = () => [...root.querySelectorAll(".weekday .coverage")].map(node => node.textContent);
+  const card = name => [...root.querySelectorAll(".course")].find(node => node.querySelector("strong").textContent === name);
+  assert.equal((await send("SHOW_CALENDAR", { courses, dayMode: "weighted", termWeeks: 17 })).ok, true);
+  assert.equal(summary.querySelector("strong").textContent, "周均 3.65 天");
+  assert.match(summary.textContent, /常规日 3 天/);
+  assert.match(summary.textContent, /最忙 5 天/);
+  assert.deepEqual(coverage(), ["9/17 周", "2/17 周"]);
+  assert.equal(card("形势与政策").querySelector(".cadence").textContent, "后半学期");
+  assert.equal(card("形势与政策").querySelector(".weeks").textContent, "9-17周");
+  assert.equal(card("大学生心理健康").querySelector(".cadence").textContent, "仅 2 周");
+  assert.equal(card("大学生心理健康").querySelector(".weeks").textContent, "8周、13周");
+  assert.equal(card("甲").querySelector(".cadence"), null);
+
+  const select = root.querySelector("select");
+  for (const [week, days] of [[7, 3], [8, 4], [9, 4], [13, 5]]) {
+    select.value = String(week);
+    select.dispatchEvent(new window.Event("change"));
+    assert.ok(summary.textContent.endsWith(days + " 天有课"));
+    assert.deepEqual(coverage(), []);
+    assert.equal(Boolean(card("形势与政策")), week >= 9);
+    assert.equal(Boolean(card("大学生心理健康")), week === 8 || week === 13);
+  }
+  assert.equal((await send("UPDATE_CALENDAR", { courses, dayMode: "regular", termWeeks: 17 })).updated, true);
+  assert.equal(select.value, "13");
+  select.value = "0";
+  select.dispatchEvent(new window.Event("change"));
+  assert.equal(summary.querySelector("strong").textContent, "常规日 3 天");
+  assert.deepEqual(coverage(), ["9/17 周", "2/17 周"]);
+});
+
+test("calendar merges complementary weeks on one weekday and honors the supplied term length", async t => {
+  const { send, root, courses } = await calendar(t);
+  assert.deepEqual([...root.querySelectorAll(".coverage")], []);
+  assert.equal(root.querySelector(".summary").textContent, "2 门课 · 1 天有课");
+  await send("UPDATE_CALENDAR", { courses, termWeeks: 18 });
+  assert.equal(root.querySelector(".coverage").textContent, "17/18 周");
+  assert.equal(root.querySelector(".summary strong").textContent, "最忙 1 天");
+  assert.match(root.querySelector(".summary").textContent, /周均 0.94 天/);
+});
+
 function publicList(t, startPage = 1) {
   const page = scraper(t, `
     <section class="public-list"><div class="cv-body"><div class="cv-row">

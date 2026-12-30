@@ -174,7 +174,7 @@
         if (!courses.length) {
           return { ok: false, error: "没有可显示的课程" };
         }
-        showCourseCalendar(courses);
+        showCourseCalendar(courses, message.payload);
         return { ok: true, count: courses.length };
       }
       case "CLOSE_CALENDAR": {
@@ -187,7 +187,7 @@
         if (!courses.length || !document.getElementById("course-scraper-calendar")) {
           return { ok: true, updated: false };
         }
-        showCourseCalendar(courses);
+        showCourseCalendar(courses, message.payload);
         return { ok: true, updated: true, count: courses.length };
       }
       case "SCRAPE_PAGE": {
@@ -394,13 +394,13 @@
 
   let calendarPreview = null;
 
-  function showCourseCalendar(courses) {
+  function showCourseCalendar(courses, { dayMode, termWeeks } = {}) {
     if (!calendarPreview?.panel.isConnected) {
       document.getElementById("course-scraper-web-preview")?.remove();
       document.getElementById("course-scraper-calendar")?.remove();
       calendarPreview = createCalendarPreview();
     }
-    calendarPreview.update(courses);
+    calendarPreview.update(courses, dayMode, termWeeks);
   }
 
   function createCalendarPreview() {
@@ -421,9 +421,12 @@
     const style = document.createElement("style");
     style.textContent = `
       * { box-sizing:border-box }
-      header { display:flex; align-items:center; gap:8px; padding:13px 14px; border-bottom:1px solid #dce6e4 }
+      header { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center;
+        gap:2px 8px; padding:10px 14px; border-bottom:1px solid #dce6e4 }
       h2 { font-size:17px; line-height:1.35; margin:0; letter-spacing:.02em }
-      .summary { font-size:12px; margin-top:2px; color:#536c68 }
+      .summary { grid-column:1/-1; font-size:12px; color:#536c68; text-wrap:pretty }
+      .summary span,.summary strong { white-space:nowrap }
+      .summary strong { color:#087364; font-weight:650 }
       button, select { height:32px; color:#244640; font:inherit; border:1px solid #cadbd7; background:white;
         border-radius:8px; cursor:pointer }
       select { margin-left:auto; padding:0 6px; background:#eff9f6; color:#086b5e; font-weight:600 }
@@ -437,7 +440,8 @@
       .weekday,.period,.slot { display:grid; place-items:center; border-right:1px solid #e4edea;
         border-bottom:1px solid #e4edea }
       .weekday,.period { position:sticky; z-index:2; font-size:12px; font-weight:600; color:#45615b; background:#f5f9f8 }
-      .weekday { top:0 }
+      .weekday { top:0; align-content:center }
+      .coverage { font-size:11px; font-weight:500; line-height:1.35; color:#087364 }
       .weekend { color:#087c6d; background:#ecf7f3 }
       .period { left:0; font-variant-numeric:tabular-nums }
       .corner { left:0; z-index:3 }
@@ -446,16 +450,16 @@
         background:var(--tint); font-size:11px; overflow-wrap:anywhere; color:#37534e }
       .course strong { display:block; color:#15332f; font-size:12px; font-weight:650 }
       .weeks { color:var(--accent); font-weight:600; margin-top:2px }
+      .cadence { display:inline-block; margin-top:2px; padding:0 4px; border-radius:4px; font-weight:650;
+        background:var(--accent); color:white; line-height:1.55 }
     `;
 
     const header = document.createElement("header");
-    const heading = document.createElement("div");
     const title = document.createElement("h2");
     title.textContent = "我的课表";
     const summary = document.createElement("div");
     summary.className = "summary";
     summary.setAttribute("aria-live", "polite");
-    heading.append(title, summary);
     const week = document.createElement("select");
     week.setAttribute("aria-label", "选择教学周");
     week.add(new Option("全部周次", "0"));
@@ -471,7 +475,7 @@
       panel.remove();
       calendarPreview = null;
     });
-    header.append(heading, week, close);
+    header.append(title, week, close, summary);
 
     const viewport = document.createElement("div");
     viewport.className = "viewport";
@@ -485,7 +489,7 @@
     document.documentElement.append(panel);
 
     // Keep the panel and controls mounted so changing plans preserves size and week.
-    let events = [];
+    let events = [], attendance, mode;
     function render() {
       const selectedWeek = Number(week.value);
       const visible = events.filter((event) =>
@@ -493,23 +497,47 @@
       );
       const names = new Set(visible.map((event) => event.courseName));
       const days = new Set(visible.map((event) => event.day));
-      summary.textContent = visible.length
-        ? `${names.size} 门课 · ${days.size} 天有课`
-        : selectedWeek ? "本周无课" : "暂无上课安排";
-      renderCalendarGrid(grid, visible);
+      const overview = selectedWeek ? null : attendance;
+      if (!visible.length) {
+        summary.textContent = selectedWeek ? "本周无课" : "暂无上课安排";
+      } else if (overview?.days.some(day => day.count > 0 && day.count < overview.termWeeks)) {
+        const kinds = {
+          regular: `常规日 ${overview.regularDays} 天`,
+          weighted: `周均 ${Number(overview.averageDays.toFixed(2))} 天`,
+          weekly: `最忙 ${overview.peakDays} 天`
+        };
+        const explanations = {
+          regular: `同一星期几在 ${overview.termWeeks} 周里至少有 ${Math.ceil(overview.termWeeks / 2) + 1} 周上课，计为一个常规日`,
+          weighted: `实际有课的总天数除以 ${overview.termWeeks} 周，同一天多节课只计一天`,
+          weekly: "逐周统计有课天数，取最多的一周"
+        };
+        summary.textContent = `${names.size} 门课`;
+        const primary = Object.hasOwn(kinds, mode) ? mode : "weekly";
+        for (const key of new Set([primary, "regular", "weighted", "weekly"])) {
+          const item = document.createElement(key === primary ? "strong" : "span");
+          item.textContent = kinds[key];
+          item.title = explanations[key];
+          summary.append(" · ", item);
+        }
+      } else {
+        summary.textContent = `${names.size} 门课 · ${days.size} 天有课`;
+      }
+      renderCalendarGrid(grid, visible, overview);
     }
     week.addEventListener("change", render);
     return {
       panel,
-      update(courses) {
+      update(courses, dayMode, termWeeks) {
         events = courses.filter(({ day, start, end }) => [day, start, end].every(Number.isInteger)
           && day >= 1 && day <= 7 && start >= 1 && end >= start && end <= 30);
+        mode = dayMode;
+        attendance = CourseScheduler.attendanceSummary(events, termWeeks);
         render();
       }
     };
   }
 
-  function renderCalendarGrid(grid, courses) {
+  function renderCalendarGrid(grid, courses, overview) {
     grid.replaceChildren();
     const periods = courses.reduce((max, course) => Math.max(max, course.end), 15);
     function cell(className, column, row, label = "") {
@@ -526,7 +554,7 @@
       cell("period", 1, period + 1, String(period).padStart(2, "0"));
     }
 
-    let column = 2;
+    let column = 2, headerHeight = 34;
     const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
     weekdays.forEach((weekday, index) => {
       // In the all-weeks view, odd/even or partially overlapping sessions need separate lanes.
@@ -538,21 +566,31 @@
         const lane = freeLane < 0 ? laneEnds.length : freeLane;
         laneEnds[lane] = course.end;
         const card = cell("course", column + lane, `${course.start + 1} / ${course.end + 2}`);
-        fillCalendarCard(card, course, weekday);
+        const cadence = overview && course.weekMask ? CourseScheduler.attendanceLabel(course.weekMask, overview.termWeeks) : "";
+        fillCalendarCard(card, course, weekday, cadence);
       }
       const width = laneEnds.length || 1;
       const range = `${column} / span ${width}`;
-      cell(index >= 5 ? "weekday weekend" : "weekday", range, 1, weekday);
+      const header = cell(index >= 5 ? "weekday weekend" : "weekday", range, 1, weekday);
+      const count = overview?.days[index]?.count;
+      if (count && count < overview.termWeeks) {
+        const coverage = document.createElement("span");
+        coverage.className = "coverage";
+        coverage.textContent = `${count}/${overview.termWeeks} 周`;
+        header.append(coverage);
+        header.title = `${weekday}共 ${count} 周有课，同一天有多节课也只计一天`;
+        headerHeight = 44;
+      }
       for (let period = 1; period <= periods; period += 1) {
         cell((period - 1) % 4 < 2 ? "slot" : "slot pair", range, period + 1);
       }
       column += width;
     });
     grid.style.gridTemplateColumns = `38px repeat(${column - 2}, minmax(80px, 1fr))`;
-    grid.style.gridTemplateRows = `34px repeat(${periods}, minmax(35px, auto))`;
+    grid.style.gridTemplateRows = `${headerHeight}px repeat(${periods}, minmax(35px, auto))`;
   }
 
-  function fillCalendarCard(card, course, weekday) {
+  function fillCalendarCard(card, course, weekday, cadence) {
     const palette = [
       ["#087364", "#def5ee"], ["#355ca0", "#e5eeff"], ["#77509b", "#f2eaff"],
       ["#8a5314", "#fff1d7"], ["#9a4665", "#ffe8f0"], ["#486e29", "#eaf5dc"]
@@ -570,12 +608,19 @@
     const weeks = document.createElement("div");
     weeks.className = "weeks";
     weeks.textContent = course.weeks || CourseScheduler.weekMaskLabel(course.weekMask);
-    card.append(heading, weeks);
+    card.append(heading);
+    if (cadence && !weeks.textContent.includes(cadence)) {
+      const tag = document.createElement("span");
+      tag.className = "cadence";
+      tag.textContent = cadence;
+      card.append(tag);
+    }
+    card.append(weeks);
     if (course.teacher) {
       card.append(document.createTextNode(course.teacher));
     }
     const range = course.start === course.end ? course.start : `${course.start}–${course.end}`;
-    card.title = [name, `${weekday} 第 ${range} 节`, weeks.textContent, course.teacher,
+    card.title = [name, `${weekday} 第 ${range} 节`, cadence, weeks.textContent, course.teacher,
       course.credits ? `${course.credits} 学分` : "", course.time].filter(Boolean).join("\n");
   }
 
