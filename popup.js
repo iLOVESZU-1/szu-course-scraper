@@ -122,6 +122,37 @@ els.expandAllPages.addEventListener("click", () => readSelectedGroups(true));
 els.scanCourseGroups.addEventListener("click", scanCourseGroups);
 els.scanAllPages.addEventListener("click", scanAllPages);
 
+// A checked course can belong to a different SZU category or be newly
+// selected after the last scan. Show the gap before the user makes a plan.
+const pendingButtons = [...document.querySelectorAll("button.pending")];
+function missingGroups() {
+  const result = state.result;
+  if (!result?.courses?.length || result.directPublic || result.scope?.startsWith("校公选课")) return [];
+  const numbers = new Set(result.courses.map(course => normalized(course.courseNumber)).filter(Boolean));
+  const names = new Set(result.courses.map(course => normalized(course.courseName)));
+  const unnumbered = new Set(result.courses.filter(course => !course.courseNumber).map(course => normalized(course.courseName)));
+  return selectedGroups().filter(group => group.courseNumber
+    ? !numbers.has(normalized(group.courseNumber)) && !unnumbered.has(normalized(group.courseName))
+    : !names.has(normalized(group.courseName)));
+}
+
+for (const button of pendingButtons) button.addEventListener("click", () => {
+  const groups = missingGroups();
+  if (!groups.length || !state.ready || state.busy) return;
+  const dialog = els.pendingDialog;
+  els.pendingNames.replaceChildren(...groups.map(group =>
+    ruleElement("li", "", [group.courseName, group.courseNumber].filter(Boolean).join(" · "))));
+  dialog.returnValue = "cancel";
+  dialog.onclose = () => {
+    if (dialog.returnValue !== "read" || !state.ready || state.busy) return;
+    const selectedGroupKeys = missingGroups().map(group => group.key);
+    if (selectedGroupKeys.length) runScrape("EXPAND_SELECTED_COURSES_ALL_PAGES", {
+      ...getCrawlOptions(), selectedGroupKeys, appendMissing: true
+    });
+  };
+  dialog.showModal();
+});
+
 function changeVisibleSelection(checked) {
   for (const group of searchedGroups()) {
     if (checked) state.selectedGroupKeys.add(group.key);
@@ -642,6 +673,12 @@ function getVisibleCourseGroups() {
 
 function syncSelectedGroupUi() {
   const count = selectedGroups().length;
+  const missing = missingGroups().length;
+  for (const button of pendingButtons) {
+    button.hidden = !missing;
+    button.disabled = !state.ready || state.busy;
+    button.textContent = missing + " 门待补读";
+  }
   els.selectedGroupCount.textContent = `已选 ${count} 门`;
   els.expandAndScrape.disabled = els.expandAllPages.disabled = !count || state.busy || !state.ready;
   els.selectAllGroups.textContent = els.groupSearch.value ? "全选匹配项" : "全选";

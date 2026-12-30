@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "深大排课助手 · Course Scraper",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "读取深大选课页，手动添加课程、屏蔽课程或指定必排班级，按学分范围和上课时间生成课表，支持逐周预览和导出。",
   "permissions": ["activeTab", "storage", "scripting"],
   "icons": {

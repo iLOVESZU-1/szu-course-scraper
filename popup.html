@@ -76,6 +76,7 @@
         </div>
         <div class="group-head line">
           <h2>课程大类 <span id="groupCount">0</span></h2>
+          <button class="link pending" hidden></button>
           <button id="selectAllGroups" class="link">全选</button>
           <button id="clearAllGroups" class="link">取消全选</button>
         </div>
@@ -108,6 +109,7 @@
       <div id="ruleList" aria-label="课程和教学班要求"></div>
       <div class="line rules-bottom">
         <div><strong id="ruleSummary"></strong><p id="ruleHint">展开课程可指定或屏蔽教学班</p></div>
+        <button class="link pending" hidden></button>
         <button class="primary" id="goPlan" disabled>去排课 →</button>
       </div>
     </section>
@@ -148,6 +150,7 @@
       <div class="line result-head">
         <h2 id="viewTitle">候选教学班</h2>
         <span><strong id="countLabel">0</strong> <span id="countUnit">个班</span> · <strong id="creditLabel">0</strong> 学分</span>
+        <button class="link pending" hidden></button>
         <button id="showCandidates" class="link" disabled>返回候选</button>
       </div>
       <div class="line filter-line">
@@ -196,6 +199,12 @@
   <dialog id="confirmClear">
     <h2 id="confirmTitle">清空缓存</h2><p id="confirmText"></p>
     <form method="dialog"><button value="no" autofocus>取消</button><button class="danger-solid" value="yes">确认清空</button></form>
+  </dialog>
+  <dialog id="pendingDialog" aria-labelledby="pendingTitle">
+    <h2 id="pendingTitle">已勾选，尚未读取教学班</h2>
+    <p>这些课暂未参与排课。可在对应选课栏目跨页补读，保留已有教学班。</p>
+    <ul id="pendingNames"></ul>
+    <form method="dialog"><button value="cancel" autofocus>关闭</button><button class="primary" value="read">跨页补读</button></form>
   </dialog>
 </body>
 </html>

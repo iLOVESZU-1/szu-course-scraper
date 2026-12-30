@@ -46,12 +46,16 @@
 
   let picker = null;
   let activeExpandJob = null;
+  let popupRequested = false;
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!POPUP_SOURCES.has(message?.source)) {
       return undefined;
     }
 
+    // Injection into a tab that was already open is not a page load. Don't
+    // start an automatic scan on top of a preview or an explicit request.
+    popupRequested = true;
     handleMessage(message)
       .then(sendResponse)
       .catch((error) => sendResponse({ ok: false, error: error.message || "操作失败" }));
@@ -231,10 +235,11 @@
     activeExpandJob = (async () => {
       try {
         await sleep(0);
-        const result = await expandSelectedCoursesAcrossPages(selectedGroupKeys, options);
+        let result = await expandSelectedCoursesAcrossPages(selectedGroupKeys, options);
+        if (options.appendMissing) result = await mergeAccumulatedSelectedResult(result, true);
         await saveResult(result);
         notifyPopup(result);
-        showToast(`自动翻页爬取完成：${result.count} 门课程`);
+        showToast(`已读取 ${result.count} 个教学班`);
       } catch (error) {
         notifyError(error.message || "自动翻页爬取失败，请刷新页面后重试。");
       } finally {
@@ -617,11 +622,11 @@
     };
   }
 
-  async function mergeAccumulatedSelectedResult(result) {
+  async function mergeAccumulatedSelectedResult(result, appendMissing = false) {
     const hostKey = resultKeyForHost(location.host);
     const data = await storageGet([hostKey, LAST_RESULT_KEY]);
     const existing = data[hostKey] || (getResultHost(data[LAST_RESULT_KEY]) === location.host ? data[LAST_RESULT_KEY] : null);
-    if (!existing?.accumulatedSelection) {
+    if (!existing?.courses?.length || existing.directPublic || (!existing.accumulatedSelection && !appendMissing)) {
       return result;
     }
 
@@ -2731,7 +2736,7 @@
   async function checkAutoScrape() {
     try {
       const data = await storageGet([AUTO_HOSTS_KEY]);
-      if (!data[AUTO_HOSTS_KEY]?.[location.host] || activeExpandJob) return;
+      if (!data[AUTO_HOSTS_KEY]?.[location.host] || activeExpandJob || popupRequested) return;
       // Login and loading pages share this host. Don't replace saved classes
       // or interact with unrelated controls before the course list is visible.
       if (!scanCourseGroups(document.body).length && !extractPublicElectiveTableCourses(document.body).length) return;

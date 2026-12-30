@@ -461,6 +461,35 @@ test("manual-only plans survive reopening and reserve their time against later w
   assert.ok([...first.messages, ...reopened.messages].every((m) => ["UPDATE_CALENDAR", "CLOSE_CALENDAR"].includes(m.type)));
 });
 
+test("a checked but unread course is named and can be fetched separately without resending other groups", async (t) => {
+  const second = { ...group, key: "MA", courseNumber: "MA", courseName: "数学" };
+  const store = {
+    "courseScraper:groups:bkxk.szu.edu.cn": { groups: [group, second], selectedGroupKeys: [group.key, second.key] }
+  };
+  saveResult(store, resultFor(classes));
+  const popup = await openPopup(t, { store, replies: {
+    EXPAND_SELECTED_COURSES_ALL_PAGES: { ok: true, accepted: true }
+  } });
+  const button = popup.el("planner").querySelector(".pending");
+  assert.equal(button.hidden, false);
+  assert.equal(button.textContent, "1 门待补读");
+  const dialog = popup.el("pendingDialog");
+  dialog.showModal = () => { dialog.open = true; };
+  button.click();
+  assert.match(popup.el("pendingNames").textContent, /数学/);
+  assert.doesNotMatch(popup.el("pendingNames").textContent, /数据结构/);
+  dialog.onclose();
+  assert.deepEqual(popup.messages, []);
+  button.click();
+  dialog.returnValue = "read";
+  dialog.onclose();
+  await settle();
+  assert.deepEqual(popup.messages.at(-1).payload.selectedGroupKeys, ["MA"]);
+  assert.equal(popup.messages.at(-1).payload.appendMissing, true);
+  popup.deliver(resultFor([...classes, { ...second, time: "周五 1-2节" }]));
+  assert.equal(button.hidden, true);
+});
+
 test("blocked courses stay out of scans and restoring blocks preserves pins and the credit target", async (t) => {
   const second = { ...group, key: "MA", courseNumber: "MA", courseName: "数学", time: "星期三 3-4节" };
   const store = {

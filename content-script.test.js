@@ -26,8 +26,10 @@ function scraper(t, html) {
   window.HTMLElement.prototype.getBoundingClientRect = function () {
     return this.closest("[hidden]") ? new window.DOMRect() : new window.DOMRect(0, 0, 40, 20);
   };
+  let autoScan;
   window.setTimeout = (fn) => {
-    if (fn.name !== "checkAutoScrape") queueMicrotask(fn);
+    if (fn.name === "checkAutoScrape") autoScan = fn;
+    else queueMicrotask(fn);
   };
   window.chrome = {
     runtime: {
@@ -47,7 +49,7 @@ function scraper(t, html) {
     const accepted = listener({ source: "course-scraper-popup:" + version, type, payload }, {}, resolve);
     if (!accepted) reject(new Error("Popup and content-script versions differ"));
   });
-  return { send, messages, saved, window, document: window.document };
+  return { send, messages, saved, window, document: window.document, autoScan };
 }
 
 async function calendar(t) {
@@ -259,6 +261,30 @@ test("only expands a selected group on the second page and returns to page one",
   assert.equal(result.pageCount, 2);
   assert.ok(result.courses.every(({ courseNumber }) => courseNumber === "1000000002"));
   assert.deepEqual(clicks, ["next", "click", "back"]);
+});
+
+test("explicitly filling a gap keeps other cached courses, even after a one-page automatic scan", async (t) => {
+  const { send, saved, clicks } = pagedCourseList(t, 1);
+  const key = "courseScraper:last:bkxk.szu.edu.cn";
+  saved[key] = { courses: [{ courseNumber: "9999999999", courseName: "数学", time: "星期一 1-2节" }] };
+  await send("EXPAND_SELECTED_COURSES_ALL_PAGES", {
+    selectedGroupKeys: ["1000000002|课程与教学论"], appendMissing: true
+  });
+  await new Promise(setImmediate);
+  assert.equal(saved[key].count, 3);
+  assert.equal(saved[key].courses[0].courseName, "数学");
+  assert.deepEqual(clicks, ["next", "click", "back"]);
+});
+
+test("injecting the script for calendar preview never launches a second automatic scan", async (t) => {
+  const { send, saved, clicks, autoScan } = courseList(t);
+  saved["courseScraper:autoHosts:v2"] = { "bkxk.szu.edu.cn": true };
+  const response = await send("SHOW_CALENDAR", { courses: [{ courseName: "数学", day: 1, start: 1, end: 2 }] });
+  assert.equal(response.ok, true);
+  await autoScan();
+  await new Promise(setImmediate);
+  assert.deepEqual(clicks, []);
+  assert.equal(saved["courseScraper:lastResult"], undefined);
 });
 
 test("a full expansion from page two includes selected groups on page one", async (t) => {

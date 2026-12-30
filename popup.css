@@ -157,3 +157,8 @@ dialog { border: none; border-radius: 14px; width: 330px; padding: 22px; color: 
 dialog::backdrop { background: #0a20245e }
 dialog p { margin: 8px 0 18px; font-size: 13px }
 dialog form { display: flex; justify-content: flex-end; gap: 10px }
+button.pending { color: #915411; background: #fff3df; padding: 0 8px }
+button.pending:hover:enabled { background: #ffe8be }
+#pendingDialog { width: 388px }
+#pendingNames { padding: 0; list-style: none; margin: 0 0 14px; max-height: 237px; overflow: auto; overflow-wrap: anywhere }
+#pendingNames li { padding: 6px 2px; border-bottom: 1px solid var(--border) }
