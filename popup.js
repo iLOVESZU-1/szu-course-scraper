@@ -35,6 +35,7 @@ const state = {
   courseGroups: [],
   selectedGroupKeys: new Set(),
   pendingAsyncScrape: false,
+  gapBase: null,
   busy: false,
   ready: false
 };
@@ -146,8 +147,10 @@ for (const button of pendingButtons) button.addEventListener("click", () => {
   dialog.onclose = () => {
     if (dialog.returnValue !== "read" || !state.ready || state.busy) return;
     const selectedGroupKeys = missingGroups().map(group => group.key);
-    if (selectedGroupKeys.length) runScrape("EXPAND_SELECTED_COURSES_ALL_PAGES", {
-      ...getCrawlOptions(), selectedGroupKeys, appendMissing: true
+    if (selectedGroupKeys.length) runScrape("EXPAND_MISSING_COURSES_ALL_PAGES", {
+      ...getCrawlOptions(), selectedGroupKeys, appendMissing: true,
+      baseHost: state.currentHost, baseCourses: state.result.courses,
+      baseProcessedGroupKeys: state.result.processedGroupKeys || []
     });
   };
   dialog.showModal();
@@ -357,8 +360,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   if (message.type === "SCRAPE_RESULT" && resultBelongsHere(message.result)) {
     state.pendingAsyncScrape = false;
     setBusy(false);
-    updateResult(message.result);
-    if (getCandidateCourses().length) openPanel("planner");
+    finishScrape(message.result);
   }
 
   if (message.type === "SCRAPE_PROGRESS") {
@@ -373,6 +375,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 
   if (message.type === "SCRAPE_ERROR") {
     state.pendingAsyncScrape = false;
+    state.gapBase = null;
     setBusy(false);
     setStatus(message.error || "展开读取失败，请刷新页面后重试。", "warn");
   }
@@ -465,10 +468,60 @@ async function init() {
   if (problem) setStatus(problem, "warn");
 }
 
+// If an incompatible script wrote only the new rows, also repair the saved
+// copy. Re-read it first so a newer, complete result is left untouched.
+async function repairPartialGap(base) {
+  const key = resultKeyForHost(state.currentHost);
+  const data = await storageGet([key, LAST_RESULT_KEY]);
+  const repaired = {};
+  for (const target of [key, LAST_RESULT_KEY]) {
+    const latest = data[target];
+    if (!resultBelongsHere(latest)) continue;
+    const seen = new Set(latest.courses.map(course => courseKey(course)));
+    const missing = base.courses.filter(course => !seen.has(courseKey(course)));
+    if (!missing.length) continue;
+    const courses = [...missing, ...latest.courses];
+    repaired[target] = {
+      ...latest, url: state.currentUrl, courses, count: courses.length,
+      processedGroupKeys: [...new Set([...(base.processedGroupKeys || []), ...(latest.processedGroupKeys || [])])]
+    };
+  }
+  if (Object.keys(repaired).length) {
+    await new Promise((resolve, reject) => chrome.storage.local.set(repaired, () => {
+      if (chrome.runtime.lastError) reject(new Error("缓存写入失败"));
+      else resolve();
+    }));
+  }
+}
+
+function finishScrape(result) {
+  const base = state.gapBase;
+  state.gapBase = null;
+  if (base) {
+    const returned = new Set((result?.courses || []).map(course => courseKey(course)));
+    if (!resultBelongsHere(result) || base.courses.some(course => !returned.has(courseKey(course)))) {
+      setStatus("补读结果不完整，已保留原有列表。请重新打开插件检查。", "warn");
+      repairPartialGap(base).catch(() => setStatus("缓存写入失败，请先导出当前列表，再重新打开插件。", "warn"));
+      return;
+    }
+  }
+  const before = base ? getCandidateCourses().length : 0;
+  updateResult(result);
+  const candidates = getCandidateCourses();
+  if (candidates.length) openPanel("planner");
+  if (base) {
+    const left = missingGroups().length;
+    const hint = left ? `还有 ${left} 门待补读，请切换到对应栏目。` : "";
+    setStatus(`已保留 ${before} 个候选班，新增 ${candidates.length - before} 个。${hint}`, left ? "warn" : "ok");
+  }
+}
+
 async function runScrape(type, payload = {}) {
   setBusy(true);
   state.pendingAsyncScrape = false;
+  state.gapBase = type === "EXPAND_MISSING_COURSES_ALL_PAGES" ? state.result : null;
   const statusText = {
+    EXPAND_MISSING_COURSES_ALL_PAGES: "正在跨页补读，已有教学班将保留。",
     EXPAND_SELECTED_COURSES: "正在展开已勾选大类并读取教学班...",
     EXPAND_SELECTED_COURSES_ALL_PAGES: "正在自动翻页展开并读取已勾选大类...",
     PREVIEW_SELECTED_COURSES: "正在展开已勾选大类并生成网页预览..."
@@ -484,11 +537,13 @@ async function runScrape(type, payload = {}) {
       setStatus(response.message || statusText, "");
       return;
     }
-    updateResult(response.result);
-    if (getCandidateCourses().length) openPanel("planner");
+    finishScrape(response.result);
   } catch (error) {
+    state.gapBase = null;
     const message = error.message || "无法访问当前网页，请刷新后重试。";
-    if (type === "PREVIEW_SELECTED_COURSES" && isClosedMessagePortError(message)) {
+    if (type === "EXPAND_MISSING_COURSES_ALL_PAGES" && isStaleContentScriptError(message)) {
+      setStatus("旧版页面脚本不支持补读，原有课程未变。请在扩展管理页重新加载插件。", "warn");
+    } else if (type === "PREVIEW_SELECTED_COURSES" && isClosedMessagePortError(message)) {
       setStatus("网页预览正在生成，请查看选课页面上方的“我的课表”窗口。", "ok");
     } else if (type === "EXPAND_SELECTED_COURSES" && isClosedMessagePortError(message)) {
       setStatus("展开任务仍可能在页面中继续运行，请稍等结果更新；如无变化再点一次。", "warn");
@@ -890,7 +945,7 @@ function getInScopeCourses(forPlanning = false) {
   const names = new Set(selected.map((group) => normalized(group.courseName)).filter(Boolean));
   const namesWithoutNumber = new Set(selected.filter((group) => !group.courseNumber).map((group) => normalized(group.courseName)));
   const scraped = (result?.courses || []).filter((course) => {
-    if (filterGroups) {
+    if (filterGroups && !course.directPublic && course.source !== "深大校公选课") {
       const name = normalized(course.courseName);
       const number = normalized(course.courseNumber);
       if (number ? !numbers.has(number) && !namesWithoutNumber.has(name) : !names.has(name)) return false;
@@ -1239,7 +1294,7 @@ async function sendToActiveTab(type, payload = {}) {
 
   try {
     const response = await postMessageToActiveTab(message);
-    if (response?.ok !== false || !isStaleContentScriptError(response.error)) return response;
+    if (type === "EXPAND_MISSING_COURSES_ALL_PAGES" || response?.ok !== false || !isStaleContentScriptError(response.error)) return response;
   } catch (error) {
     // Never repeat a partly completed job when a message port closes during navigation.
     if (!canInjectContentScript() || !/receiving end does not exist/i.test(error.message)) throw error;

@@ -468,7 +468,7 @@ test("a checked but unread course is named and can be fetched separately without
   };
   saveResult(store, resultFor(classes));
   const popup = await openPopup(t, { store, replies: {
-    EXPAND_SELECTED_COURSES_ALL_PAGES: { ok: true, accepted: true }
+    EXPAND_MISSING_COURSES_ALL_PAGES: { ok: true, accepted: true }
   } });
   const button = popup.el("planner").querySelector(".pending");
   assert.equal(button.hidden, false);
@@ -485,10 +485,52 @@ test("a checked but unread course is named and can be fetched separately without
   dialog.onclose();
   await settle();
   assert.deepEqual(popup.messages.at(-1).payload.selectedGroupKeys, ["MA"]);
+  assert.equal(popup.messages.at(-1).type, "EXPAND_MISSING_COURSES_ALL_PAGES");
+  assert.deepEqual(popup.messages.at(-1).payload.baseCourses, classes);
   assert.equal(popup.messages.at(-1).payload.appendMissing, true);
   popup.deliver(resultFor([...classes, { ...second, time: "周五 1-2节" }]));
   assert.equal(button.hidden, true);
+  assert.match(popup.el("status").textContent, /已保留 2 .*新增 1/);
 });
+
+for (const stale of [true, false]) {
+  test("gap fill safeguards 37 classes and credit settings on " + (stale ? "unknown command" : "an incomplete notification"), async t => {
+    const base = Array.from({ length: 37 }, (_, i) => ({ ...classes[0], classNumber: String(i + 1) }));
+    const missing = Array.from({ length: 5 }, (_, i) => ({
+      ...group, key: "MA" + i, courseNumber: "MA" + i, courseName: "数学" + i
+    }));
+    const groups = [group, ...missing];
+    const store = {
+      "courseScraper:groups:bkxk.szu.edu.cn": { groups, selectedGroupKeys: groups.map(g => g.key) },
+      "courseScraper:rules:bkxk.szu.edu.cn": { minCredits: "25", maxCredits: "28" }
+    };
+    saveResult(store, resultFor(base));
+    const popup = await openPopup(t, { store, replies: {
+      EXPAND_MISSING_COURSES_ALL_PAGES: stale ? { ok: false, error: "未知操作" } : { ok: true, accepted: true }
+    } });
+    const button = popup.el("planner").querySelector(".pending");
+    assert.equal(button.textContent, "5 门待补读");
+    const dialog = popup.el("pendingDialog");
+    dialog.showModal = () => {};
+    button.click();
+    dialog.returnValue = "read";
+    dialog.onclose();
+    await settle();
+    assert.deepEqual(popup.messages.map(m => m.type), ["EXPAND_MISSING_COURSES_ALL_PAGES"]);
+    if (stale) {
+      assert.match(popup.el("status").textContent, /旧版.*重新加载/);
+    } else {
+      popup.deliver(resultFor([missing[0]]));
+      await settle();
+      assert.match(popup.el("status").textContent, /结果不完整/);
+    }
+    assert.equal(popup.el("countLabel").textContent, "37");
+    const restored = await openPopup(t, { store });
+    assert.equal(restored.el("countLabel").textContent, stale ? "37" : "38");
+    assert.match(restored.el("editRules").textContent, /25–28 学分/);
+    assert.deepEqual(store["courseScraper:lastResult"].courses.slice(0, 37), base);
+  });
+}
 
 test("blocked courses stay out of scans and restoring blocks preserves pins and the credit target", async (t) => {
   const second = { ...group, key: "MA", courseNumber: "MA", courseName: "数学", time: "星期三 3-4节" };

@@ -364,3 +364,124 @@ test("enrollment actions are never clicked even if styled as a course count", as
   assert.deepEqual(clicks, []);
   assert.deepEqual(saved, {});
 });
+
+const hostResult = "courseScraper:last:bkxk.szu.edu.cn";
+const lastResult = "courseScraper:lastResult";
+const fillGaps = "EXPAND_MISSING_COURSES_ALL_PAGES";
+const gapPayload = { selectedGroupKeys: ["1000000002|课程与教学论"] };
+
+function sectionIds(result) {
+  return Array.from(result.courses, c => c.courseNumber + "/" + c.classNumber).sort();
+}
+
+for (const source of ["public electives", "an automatic single-page scan", "a previous cross-page scan"]) {
+  test("gap fill preserves matching class numbers and names from " + source, async (t) => {
+    const prior = source === "public electives" ? publicList(t) : courseList(t);
+    if (source === "public electives") {
+      await prior.send("SCAN_COURSE_GROUPS_ALL_PAGES");
+      assert.equal(prior.saved[hostResult].directPublic, true);
+    } else if (source === "an automatic single-page scan") {
+      prior.saved["courseScraper:autoHosts:v2"] = { "bkxk.szu.edu.cn": true };
+      await prior.autoScan();
+    } else {
+      await prior.send("EXPAND_SELECTED_COURSES_ALL_PAGES", { selectedGroupKeys: ["1000000003|课程与教学论"] });
+    }
+    await new Promise(setImmediate);
+    const existing = structuredClone(prior.saved[hostResult]);
+    assert.equal(existing.courses.length, 2);
+
+    const { send, clicks, saved, messages } = pagedCourseList(t, 1);
+    saved[hostResult] = saved[lastResult] = existing;
+    const expected = [...sectionIds(existing), "1000000002/01", "1000000002/02"].sort();
+    const response = await send(fillGaps, gapPayload);
+    assert.equal(response.accepted, true, response.error);
+    await new Promise(setImmediate);
+    assert.deepEqual(clicks, ["next", "click", "back"]);
+    const notice = messages.find(message => message.type === "SCRAPE_RESULT");
+    assert.ok(notice, JSON.stringify(messages.at(-1)));
+    for (const result of [saved[hostResult], saved[lastResult], notice.result]) {
+      assert.equal(result.count, 4);
+      assert.deepEqual(sectionIds(result), expected);
+      for (const original of existing.courses) {
+        const kept = result.courses.find(c => c.courseNumber === original.courseNumber && c.classNumber === original.classNumber);
+        assert.equal(kept.time, original.time);
+        assert.equal(kept.teacher, original.teacher);
+      }
+    }
+    assert.doesNotMatch(JSON.stringify(saved), /fake-token|secret/);
+  });
+}
+
+test("a failed gap scan never replaces the cached courses or sends a successful result", async (t) => {
+  const { send, saved, messages, document } = pagedCourseList(t, 1);
+  const original = { count: 1, courses: [{ courseName: "数学", courseNumber: "9900000000", classNumber: "01" }] };
+  saved[hostResult] = saved[lastResult] = structuredClone(original);
+  document.getElementById("recommendDown").onclick = () => {};
+  const response = await send(fillGaps, { selectedGroupKeys: ["1000000001|课程与教学论", ...gapPayload.selectedGroupKeys] });
+  assert.equal(response.accepted, true, response.error);
+  await new Promise(setImmediate);
+  assert.ok(messages.some(message => message.type === "SCRAPE_ERROR"));
+  assert.ok(!messages.some(message => message.type === "SCRAPE_RESULT"));
+  assert.deepEqual(saved[hostResult], original);
+  assert.deepEqual(saved[lastResult], original);
+});
+
+test("a quiet automatic page read cannot displace courses already collected across pages", async (t) => {
+  const initial = pagedCourseList(t, 1);
+  await initial.send("EXPAND_SELECTED_COURSES_ALL_PAGES", {
+    selectedGroupKeys: ["1000000001|课程与教学论", ...gapPayload.selectedGroupKeys]
+  });
+  await new Promise(setImmediate);
+  const previous = initial.saved[hostResult];
+  assert.equal(previous.count, 4);
+  const { autoScan, saved, messages } = courseList(t);
+  saved[hostResult] = saved[lastResult] = structuredClone(previous);
+  saved["courseScraper:autoHosts:v2"] = { "bkxk.szu.edu.cn": true };
+  await autoScan();
+  await new Promise(setImmediate);
+  const notices = messages.filter(message => message.type === "SCRAPE_RESULT");
+  for (const result of [saved[hostResult], saved[lastResult], ...notices.map(m => m.result)]) {
+    const kept = sectionIds(result);
+    for (const id of sectionIds(previous)) assert.ok(kept.includes(id), "missing cached class " + id);
+  }
+});
+
+async function assertGapUnion(t, baseCourses, cachedCourses, expected) {
+  const { send, saved, messages } = pagedCourseList(t, 1);
+  saved[hostResult] = saved[lastResult] = {
+    url: "https://bkxk.szu.edu.cn", count: cachedCourses.length, courses: cachedCourses
+  };
+  const response = await send(fillGaps, { ...gapPayload, baseCourses });
+  assert.equal(response.accepted, true, response.error);
+  await new Promise(setImmediate);
+  const notices = messages.filter(message => message.type === "SCRAPE_RESULT");
+  assert.equal(notices.length, 1, JSON.stringify(messages.at(-1)));
+  for (const result of [saved[hostResult], saved[lastResult], notices[0].result]) {
+    assert.equal(result.count, expected.length);
+    assert.deepEqual(sectionIds(result), expected);
+    assert.deepEqual(result.courses, saved[hostResult].courses);
+  }
+}
+
+test("gap fill keeps all 37 classes from the click alongside a cache-only class and two new classes", async (t) => {
+  const baseCourses = Array.from({ length: 37 }, (_, i) => ({
+    courseName: "示例课程", courseNumber: "2222222222", classNumber: String(i + 1).padStart(2, "0"),
+    teacher: "陈老师", time: "1-17周 星期三 7-8节", credits: "3"
+  }));
+  const extra = { courseName: "数学", courseNumber: "9900000000", classNumber: "01", time: "星期二 3-4节" };
+  const expected = [...sectionIds({ courses: baseCourses }), "9900000000/01", "1000000002/01", "1000000002/02"].sort();
+  await assertGapUnion(t, baseCourses, [extra], expected);
+});
+
+test("gap fill preserves distinct sections of one group and deduplicates identical rows across all sources", async (t) => {
+  const prior = pagedCourseList(t, 1);
+  await prior.send("EXPAND_SELECTED_COURSES_ALL_PAGES", gapPayload);
+  await new Promise(setImmediate);
+  const first = structuredClone(prior.saved[hostResult].courses.find(c => c.classNumber === "01"));
+  assert.ok(first);
+  const baseCourses = [first, { ...first }, { ...first, classNumber: "03" }];
+  const cachedCourses = [{ ...first }, { ...first, classNumber: "04" }];
+  await assertGapUnion(t, baseCourses, cachedCourses, [
+    "1000000002/01", "1000000002/02", "1000000002/03", "1000000002/04"
+  ]);
+});

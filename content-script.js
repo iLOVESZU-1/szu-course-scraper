@@ -115,14 +115,23 @@
         }
         return startExpandJob("勾选大类爬取", { selectedGroupKeys, accumulateSelected: true });
       }
+      // Older scripts ignore new flags on the full-scan command. Keep gap
+      // filling a distinct operation so they reject it before doing any work.
+      case "EXPAND_MISSING_COURSES_ALL_PAGES":
       case "EXPAND_SELECTED_COURSES_ALL_PAGES": {
+        if (message.payload?.baseHost && message.payload.baseHost !== location.host) {
+          throw new Error("选课站点已切换，请重新打开插件后再试。");
+        }
         const selectedGroupKeys = Array.isArray(message.payload?.selectedGroupKeys)
           ? message.payload.selectedGroupKeys.filter(Boolean)
           : [];
         if (!selectedGroupKeys.length) {
           return { ok: false, error: "请先勾选至少一个课程大类" };
         }
-        return startExpandAllPagesJob(selectedGroupKeys, message.payload || {});
+        return startExpandAllPagesJob(selectedGroupKeys, {
+          ...message.payload,
+          appendMissing: message.type === "EXPAND_MISSING_COURSES_ALL_PAGES" || message.payload.appendMissing === true
+        });
       }
       case "PREVIEW_SELECTED_COURSES": {
         const selectedGroupKeys = Array.isArray(message.payload?.selectedGroupKeys)
@@ -199,7 +208,9 @@
         if (!result.courses.length) {
           throw new Error("未读到教学班，已保留上次结果。请在课程列表加载完成后重试。");
         }
-        if (options.accumulateSelected) {
+        if (options.quiet) {
+          result = await appendToCachedCourses(result);
+        } else if (options.accumulateSelected) {
           result = await mergeAccumulatedSelectedResult(result);
         }
         if (options.previewOnly) {
@@ -236,10 +247,10 @@
       try {
         await sleep(0);
         let result = await expandSelectedCoursesAcrossPages(selectedGroupKeys, options);
-        if (options.appendMissing) result = await mergeAccumulatedSelectedResult(result, true);
+        if (options.appendMissing) result = await appendToCachedCourses(result, options);
         await saveResult(result);
         notifyPopup(result);
-        showToast(`已读取 ${result.count} 个教学班`);
+        showToast(options.appendMissing ? `补读完成，已保留原有教学班，共 ${result.count} 个班` : `已读取 ${result.count} 个教学班`);
       } catch (error) {
         notifyError(error.message || "自动翻页爬取失败，请刷新页面后重试。");
       } finally {
@@ -250,7 +261,7 @@
     return {
       ok: true,
       accepted: true,
-      message: "已开始自动翻页爬取，完成后会更新课程表。"
+      message: options.appendMissing ? "正在跨页补读，已有教学班将保留。" : "已开始自动翻页爬取，完成后会更新课程表。"
     };
   }
 
@@ -292,6 +303,7 @@
     }
 
     if (!result?.courses?.length) {
+      if (options.appendMissing) throw new Error("本栏目未找到待补读课程，已保留原有教学班。请切换到对应栏目再试。");
       throw new Error("没有在已勾选大类中找到可爬取的教学班");
     }
     return { ...result, scope: `跨 ${pages} 页自动爬取`, pageCount: pages };
@@ -622,11 +634,46 @@
     };
   }
 
-  async function mergeAccumulatedSelectedResult(result, appendMissing = false) {
+  async function cachedResultForPage() {
     const hostKey = resultKeyForHost(location.host);
     const data = await storageGet([hostKey, LAST_RESULT_KEY]);
-    const existing = data[hostKey] || (getResultHost(data[LAST_RESULT_KEY]) === location.host ? data[LAST_RESULT_KEY] : null);
-    if (!existing?.courses?.length || existing.directPublic || (!existing.accumulatedSelection && !appendMissing)) {
+    const cached = data[hostKey];
+    if (cached && (!cached.url || getResultHost(cached) === location.host)) return cached;
+    return getResultHost(data[LAST_RESULT_KEY]) === location.host ? data[LAST_RESULT_KEY] : null;
+  }
+
+  // A partial page is never authoritative for a whole course. Start with
+  // the popup's snapshot, then include anything saved while we were paging.
+  // This must happen here even if the popup has already closed.
+  async function appendToCachedCourses(result, options = {}) {
+    const existing = await cachedResultForPage();
+    const base = options.baseCourses || [];
+    if (!base.length && !existing?.courses?.length) return result;
+    const courses = new Map();
+    function append(rows, directPublic) {
+      for (const course of rows) {
+        const key = teachingClassKey(course);
+        if (!courses.has(key)) courses.set(key, directPublic ? { ...course, directPublic: true } : course);
+      }
+    }
+    append(base, false);
+    append(existing?.courses || [], existing?.directPublic || existing?.scope?.startsWith("校公选课"));
+    append(result.courses, result.directPublic);
+    const merged = [...courses.values()];
+    return {
+      ...result,
+      count: merged.length,
+      directPublic: merged.every(course => course.directPublic),
+      accumulatedSelection: Boolean(options.appendMissing || existing?.accumulatedSelection || result.accumulatedSelection),
+      processedGroupKeys: [...new Set([...(options.baseProcessedGroupKeys || []),
+        ...(existing?.processedGroupKeys || []), ...(result.processedGroupKeys || [])])],
+      courses: merged
+    };
+  }
+
+  async function mergeAccumulatedSelectedResult(result) {
+    const existing = await cachedResultForPage();
+    if (!existing?.courses?.length || existing.directPublic || !existing.accumulatedSelection) {
       return result;
     }
 
@@ -2454,6 +2501,12 @@
     return blocks;
   }
 
+  function teachingClassKey(course) {
+    return [course.courseName, course.courseNumber, course.courseTotalNumber, course.classNumber,
+      course.teacher, course.weeks, course.time, course.sections, course.credits,
+      course.courseCategory, course.courseNature].join("|").toLowerCase().replace(/\s+/g, "");
+  }
+
   function dedupeCourses(courses) {
     const seen = new Set();
     const result = [];
@@ -2462,20 +2515,7 @@
         continue;
       }
       const normalized = normalizeCourse(course);
-      const key = [
-        normalized.courseName,
-        normalized.courseNumber,
-        normalized.courseTotalNumber,
-        normalized.classNumber,
-        normalized.teacher,
-        normalized.weeks,
-        normalized.time,
-        normalized.sections,
-        normalized.credits
-      ]
-        .join("|")
-        .toLowerCase()
-        .replace(/\s+/g, "");
+      const key = teachingClassKey(normalized);
       if (!seen.has(key)) {
         seen.add(key);
         result.push(normalized);
