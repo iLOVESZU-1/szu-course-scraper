@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "深大排课助手 · Course Scraper",
-  "version": "0.8.0",
-  "description": "读取深圳大学选课页的教学班，按上课天数和时段生成排课方案，预览每周课表或导出课程。",
+  "version": "0.9.0",
+  "description": "读取深大选课页，手动添加课程、屏蔽课程或指定必排班级，按学分范围和上课时间生成课表，支持逐周预览和导出。",
   "permissions": ["activeTab", "storage", "scripting"],
   "icons": {
     "16": "icons/icon16.png",

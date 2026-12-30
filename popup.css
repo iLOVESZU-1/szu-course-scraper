@@ -47,7 +47,7 @@ header { padding: 16px 20px 10px; gap: 11px }
 .switch input::after { content: ""; display: block; width: 13px; height: 13px; background: white; border-radius: 50%; transition: transform .14s }
 .switch input:checked { background: var(--green) }
 .switch input:checked::after { transform: translateX(13px) }
-nav { border-bottom: 1px solid var(--border); padding: 0 20px; gap: 23px }
+nav { border-bottom: 1px solid var(--border); padding: 0 20px; gap: 25px }
 nav button { padding: 0 4px; height: 42px; border: none; border-radius: 0; color: var(--muted); font-size: 14px }
 nav button[aria-pressed=true] { color: var(--green); box-shadow: inset 0 -3px var(--green) }
 main { flex: 1; min-height: 0; overflow: auto; padding: 14px 20px 12px }
@@ -64,17 +64,17 @@ main > section, #groupPicker { display: flex; flex-direction: column; height: 10
 #groupSearch { flex: 1; background: var(--surface); height: 33px }
 #groupSearch::placeholder { color: #6c8380 }
 .group-head { padding: 0 0 6px; border-bottom: 1px solid var(--border) }
-.group-head h2, .selection span, .result-head > span, .export-row div, #filterButton, .footnote span { margin-right: auto }
+.group-head h2, .selection span, .result-head > span, .export-row div, #editRules, .footnote span { margin-right: auto }
 #groupCount { color: var(--green); margin-left: 2px }
 #groupList, .table-wrap { flex: 1; min-height: 92px; overflow: auto; overscroll-behavior: contain }
 .group-option { display: flex; align-items: center; gap: 11px; border-bottom: 1px solid #edf2f2; padding: 9px 10px; line-height: 1.45 }
 .group-option:hover { background: var(--surface) }
 .group-option:has(:checked) { background: #eff9f6 }
-.group-name { flex: 1; font-weight: 600; overflow-wrap: anywhere }
+.group-name { flex: 1; font-size: 13px; font-weight: 600; overflow-wrap: anywhere }
 .group-detail { display: block; margin-top: 2px; font-weight: 400; color: var(--muted); font-size: 12px }
 .group-class-count { color: #456560; font-size: 12px }
 .processed .group-class-count { color: var(--green) }
-.selection { border-top: 1px solid var(--border); padding-top: 10px; font-weight: 600 }
+.selection { border-top: 1px solid var(--border); padding-top: 10px; font-weight: 600; font-size: 13px }
 #selectedGroupCount { color: var(--green); white-space: nowrap }
 .planner-controls { grid-template-columns: 1fr 1.4fr 1fr }
 #advancedOptions, #filterOptions { grid-template-columns: repeat(3, minmax(0, 1fr)) }
@@ -89,7 +89,47 @@ summary { cursor: pointer }
 .result-head span { color: var(--muted); font-size: 12px }
 .result-head strong { color: var(--green); font-weight: 650; font-size: 14px }
 #showCandidates:disabled { visibility: hidden }
-.filter-line { margin-bottom: 4px }
+.filter-line { margin-bottom: 4px; gap: 5px }
+#editRules { min-width: 0; justify-content: flex-start; overflow: hidden; color: #146859 }
+.credit-range { flex: none; gap: 7px; background: var(--surface); border-radius: 10px; padding: 10px 12px; color: var(--muted) }
+.credit-range h2 { color: var(--ink); white-space: nowrap; margin-right: 4px }
+.credit-range input[type=number] { width: 79px; height: 33px; color: var(--ink); padding: 0 5px 0 10px }
+.credit-range input[aria-invalid=true] { border-color: #c97337; background: #fff8ef }
+#addCourse, #goPlan { height: 33px; margin-left: auto; gap: 4px; color: var(--green); border-color: #99c7bf }
+#goPlan { color: white; min-width: 98px }
+#goPlan:disabled { color: var(--muted) }
+#rules .search-row { margin: 10px 0 5px; flex: none }
+#ruleSearch { flex: 1; height: 33px }
+#ruleFilter { height: 33px; min-width: 110px; padding: 0 6px }
+#ruleList { flex: 1; min-height: 100px; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable }
+.rule-item { border-bottom: 1px solid #e5edeb; padding-right: 5px }
+.rule-item:last-child { border: 0 }
+.rule-head, .rule-class, .rule-modes { display: flex; align-items: center; gap: 6px }
+.rule-head { padding: 6px 0 }
+.rule-expand { flex: 1; padding: 5px 4px; height: auto; min-width: 0; justify-content: flex-start; text-align: left; border: 0; white-space: normal }
+.rule-expand::before { content: ""; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); width: 6px; height: 6px; flex: none; transform: rotate(-45deg); margin: 0 5px 0 2px }
+.rule-expand[aria-expanded=true]::before { transform: rotate(45deg) }
+.rule-info { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.45 }
+.rule-info strong { font-weight: 600 }
+.rule-info small { display: block; font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 2px; white-space: pre-line }
+.rule-item[data-state=blocked] .rule-expand { color: #788785 }
+.rule-modes { padding: 3px; background: #f0f4f3; border-radius: 9px; gap: 1px; flex: none }
+.rule-modes button { height: 26px; font-weight: 500; font-size: 12px; padding: 0 9px; color: #536967; background: transparent; border: 0; border-radius: 6px }
+.rule-modes [aria-pressed=true] { background: white; box-shadow: 0 1px 3px #10302720; color: var(--ink); font-weight: 600 }
+.rule-modes [data-mode=required][aria-pressed=true], .pin-class[aria-pressed=true] { background: var(--green); color: white }
+.rule-modes [data-mode=blocked][aria-pressed=true] { color: #992f25; background: #ffe5df }
+.rule-classes { background: var(--surface); padding: 0 9px; border-radius: 8px; margin: 0 0 8px 12px }
+.rule-class { padding: 9px 0; border-bottom: 1px solid var(--border); gap: 4px }
+.rule-class:last-child { border: 0 }
+.rule-class button { font-size: 12px; padding: 0 7px; height: 28px }
+.rule-class .pin-class[aria-pressed=true]:hover { background: #065c50 }
+.rule-classes .unavailable { color: #945610; padding: 8px 0; font-size: 12px }
+.rules-bottom { border-top: 1px solid var(--border); padding-top: 9px }
+#ruleSummary { color: var(--green); font-size: 13px; font-weight: 600 }
+#ruleHint { margin-top: 2px; overflow-wrap: anywhere }
+#ruleHint.warn { color: #945610 }
+.rule-marker { font-size: 11px; padding: 1px 4px; background: var(--soft); color: var(--green); border-radius: 4px; margin-right: 4px }
+.rule-marker.blocked { background: #fff2ed; color: #98382a }
 #filterOptions { margin: 0 0 8px; padding: 8px 10px; font-size: 12px }
 table { width: 100%; table-layout: fixed; border-spacing: 0; text-align: left; font-size: 12px }
 th { background: var(--surface); color: var(--muted); position: sticky; top: 0; font-weight: 500 }

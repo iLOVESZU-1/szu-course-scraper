@@ -29,6 +29,9 @@ const state = {
   exportMode: "detailed",
   excludedCategories: new Set(),
   deletedCourseKeys: new Set(),
+  rules: new Map(),
+  manualCourses: [],
+  openRule: "",
   courseGroups: [],
   selectedGroupKeys: new Set(),
   pendingAsyncScrape: false,
@@ -74,8 +77,10 @@ function openPanel(id) {
     els[tab.dataset.panel].hidden = !active;
   }
   document.querySelector("main").scrollTop = 0;
+  if (id === "rules") renderRules();
 }
 
+bindRules();
 for (const tab of tabs) tab.addEventListener("click", () => openPanel(tab.dataset.panel));
 for (const button of [els.optionsButton, els.filterButton]) {
   const panel = els[button.getAttribute("aria-controls")];
@@ -130,7 +135,8 @@ function changeVisibleSelection(checked) {
 els.selectAllGroups.addEventListener("click", () => changeVisibleSelection(true));
 els.clearAllGroups.addEventListener("click", () => changeVisibleSelection(false));
 
-function confirmClear(title, text, action) {
+function confirmClear(title, text, action, confirmLabel = "确认清空") {
+  els.confirmClear.querySelector('[value="yes"]').textContent = confirmLabel;
   els.confirmTitle.textContent = title;
   els.confirmText.textContent = text;
   els.confirmClear.returnValue = "no";
@@ -150,7 +156,7 @@ els.clearGroupCache.addEventListener("click", () => confirmClear("清空课程�
   setStatus("已清空课程大类，已读取的教学班仍可用于排课。", "ok");
 }));
 
-els.clearAllCache.addEventListener("click", () => confirmClear("清空本站缓存", "将清空本站的课程、勾选、筛选和排课方案。不会改变教务系统中的志愿。", clearAllCourseCache));
+els.clearAllCache.addEventListener("click", () => confirmClear("清空本站缓存", "将清空本站课程、手动添加的课、勾选、排课要求及方案。教务系统中的志愿保持不变。", clearAllCourseCache));
 
 els.showCalendar.addEventListener("click", async () => {
   if (state.activePlanIndex < 0) {
@@ -226,6 +232,7 @@ els.downloadAllPlans.addEventListener("click", () => {
   }
   const payload = {
     strategy: state.planResult.strategy,
+    constraints: state.planResult.constraints,
     generatedAt: state.planResult.generatedAt,
     plans: state.planResult.plans.map((plan) => ({
       id: plan.id,
@@ -286,15 +293,19 @@ for (const filter of categoryFilters) {
 els.resetCourseEdits.addEventListener("click", async () => {
   state.excludedCategories.clear();
   state.deletedCourseKeys.clear();
+  for (const [key, rule] of state.rules) {
+    if (rule.mode === "blocked") state.rules.delete(key);
+  }
   for (const filter of categoryFilters) {
     filter.element.checked = false;
   }
   await Promise.all([
+    persistRules(),
     storageSet({ [filterKey()]: [] }),
     storageSet({ [deletedCoursesKeyForHost(state.currentHost)]: [] })
   ]);
   renderCourseGroups();
-  refreshAfterCourseEdit("已恢复全部课程和类别");
+  refreshAfterCourseEdit("已恢复屏蔽项，保留必排和学分要求");
 });
 
 for (const input of document.querySelectorAll("input[name='exportMode']")) {
@@ -370,7 +381,8 @@ async function init() {
   const deletedKey = deletedCoursesKeyForHost(state.currentHost);
   const groupKey = groupCacheKeyForHost(state.currentHost);
   const planKey = planCacheKeyForHost(state.currentHost);
-  const data = await storageGet([AUTO_HOSTS_KEY, FILTER_PREFS_KEY, filterKey(), LAST_RESULT_KEY, hostKey, deletedKey, groupKey, planKey, scannedKey()]);
+  const data = await storageGet([AUTO_HOSTS_KEY, FILTER_PREFS_KEY, filterKey(), LAST_RESULT_KEY, hostKey, deletedKey, groupKey, planKey, scannedKey(), rulesKey()]);
+  loadRules(data[rulesKey()]);
   // Remove session parameters stored by earlier releases.
   const cleaned = {};
   for (const key of [hostKey, LAST_RESULT_KEY]) {
@@ -413,11 +425,13 @@ async function init() {
   updateResult(result || null, false, true);
   setBusy(false);
   setStatus(state.courseGroups.length ? "勾选课程后，获取相应的教学班。" : "已连接选课页，可读取当前课程列表。", "ok");
-  if (result?.courses?.length) {
+  if (result?.courses?.length || state.manualCourses.length) {
     setStatus(`已恢复 ${getCandidateCourses().length} 个候选教学班`, "ok");
     openPanel("planner");
   }
   restorePlanSession(data[planKey]);
+  const problem = ruleProblem(getCandidateCourses());
+  if (problem) setStatus(problem, "warn");
 }
 
 async function runScrape(type, payload = {}) {
@@ -516,7 +530,7 @@ function getCrawlOptions() {
 async function clearAllCourseCache() {
   const host = state.currentHost;
   const removeKeys = [resultKeyForHost(host), deletedCoursesKeyForHost(host), groupCacheKeyForHost(host),
-    planCacheKeyForHost(host), scannedKey()];
+    planCacheKeyForHost(host), scannedKey(), rulesKey()];
   const data = await storageGet([LAST_RESULT_KEY]);
   if (resultBelongsHere(data[LAST_RESULT_KEY])) removeKeys.push(LAST_RESULT_KEY);
   await storageRemove(removeKeys);
@@ -525,6 +539,12 @@ async function clearAllCourseCache() {
   state.selectedGroupKeys.clear();
   state.excludedCategories.clear();
   state.deletedCourseKeys.clear();
+  loadRules();
+  els.planningMode.value = "simple";
+  els.strategySelect.value = "compact";
+  els.maxDaysSelect.value = "0";
+  els.earlyPolicySelect.value = els.eveningPolicySelect.value = "allow";
+  togglePlanningMode();
   for (const filter of categoryFilters) filter.element.checked = false;
   els.groupSearch.value = "";
   updateResult(null, false);
@@ -583,7 +603,9 @@ function renderCourseGroups() {
     const count = document.createElement("span");
     count.className = "group-class-count";
     const processed = processedKeys.has(group.key);
-    count.textContent = processed ? "已读取" : group.classCount ? `${group.classCount}班` : "";
+    const mode = state.rules.get(ruleKey(group.courseName))?.mode;
+    count.textContent = mode === "blocked" ? "已屏蔽" : mode === "required" ? "必排" :
+      processed ? "已读取" : group.classCount ? `${group.classCount}班` : "";
     if (processed) {
       label.classList.add("processed");
     }
@@ -604,7 +626,8 @@ function allowedCategory(course) {
 // Searching only narrows the list. Excluding a category also suspends its
 // selections for fetching and planning until the user restores the category.
 function selectedGroups() {
-  return state.courseGroups.filter((group) => state.selectedGroupKeys.has(group.key) && allowedCategory(group));
+  return state.courseGroups.filter((group) => state.selectedGroupKeys.has(group.key) && allowedCategory(group)
+    && state.rules.get(ruleKey(group.courseName))?.mode !== "blocked");
 }
 
 function getVisibleCourseGroups() {
@@ -632,18 +655,27 @@ function updateResult(result, showStatus = true, preservePlanCache = false) {
   renderCourseGroups();
   els.timeLabel.textContent = result?.scrapedAt ? `更新于 ${formatTime(result.scrapedAt)} · 不提交选课` : "仅供排课参考，不提交选课";
   if (showStatus) {
-    const n = getCandidateCourses().length;
-    setStatus(n ? `已读取 ${n} 个候选教学班，可生成排课方案。` : "没有可用的教学班，请检查勾选和排除条件。", n ? "ok" : "warn");
+    const candidates = getCandidateCourses();
+    const problem = ruleProblem(candidates);
+    const n = candidates.length;
+    setStatus(problem || (n ? `当前有 ${n} 个候选教学班，可生成排课方案。` : "没有可用的教学班，请检查勾选和排除条件。"),
+      n && !problem ? "ok" : "warn");
   }
 }
 
 function generateSchedulePlans() {
   if (!state.ready || state.busy) return;
   const courses = getCandidateCourses();
+  const problem = ruleProblem(courses);
+  if (problem) {
+    setStatus(problem, "warn");
+    openPanel("rules");
+    return;
+  }
   if (!courses.length) return;
   setBusy(true);
   setStatus("正在排除时间冲突并比较教学班…", "");
-  const constraints = els.planningMode.value === "advanced" ? getScheduleConstraints() : {};
+  const constraints = getScheduleConstraints();
   setTimeout(() => {
     try {
       const strategy = els.strategySelect.value;
@@ -652,13 +684,16 @@ function generateSchedulePlans() {
         invalidatePlans();
         renderCurrentView();
         persistPlanSession();
-        setStatus("没有符合条件的方案。请放宽天数、早课或晚课限制，或检查课程时间。", "warn");
+        setStatus(outcome.reason || "没有符合条件的方案，请检查必排课、学分和时间要求。", "warn");
         return;
       }
       state.planResult = { ...outcome, strategy, generatedAt: new Date().toISOString() };
       populatePlanSelect(outcome.plans);
       showPlan(0);
-      const skipped = outcome.skipped.length ? `，${outcome.skipped.length} 门缺少有效时间` : "";
+      const unknown = (constraints.minCredits !== null || constraints.maxCredits !== null)
+        ? courses.filter(course => CourseScheduler.creditValue(course.credits) === null).length : 0;
+      const skipped = (outcome.skipped.length ? `，${outcome.skipped.length} 门缺少有效时间` : "") +
+        (unknown ? `，已跳过 ${unknown} 个学分未知的班` : "");
       setStatus(`已生成 ${outcome.plans.length} 份无冲突方案${skipped}`, "ok");
     } catch (error) {
       setStatus(error.message || "排课失败", "warn");
@@ -669,7 +704,11 @@ function generateSchedulePlans() {
 }
 
 function getScheduleConstraints() {
+  const { minCredits, maxCredits } = readCreditBounds();
+  const basic = { minCredits, maxCredits, requiredCourseNames: requirements().map(rule => rule.name) };
+  if (els.planningMode.value !== "advanced") return basic;
   return {
+    ...basic,
     maxDays: Number(els.maxDaysSelect.value || 0),
     earlyPolicy: els.earlyPolicySelect.value,
     eveningPolicy: els.eveningPolicySelect.value
@@ -687,7 +726,7 @@ function populatePlanSelect(plans) {
   els.planSelect.firstChild.disabled = true;
   plans.forEach((plan, index) => {
     const m = plan.metrics;
-    const option = new Option(`方案 ${index + 1}  ·  ${plan.courses.length} 门  ·  ${m.classDays} 天上课  ·  ${m.score.total} 分`, String(index));
+    const option = new Option(`方案 ${index + 1}  ·  ${plan.courses.length} 门  ·  ${m.selectedCredits} 学分  ·  ${m.classDays} 天上课  ·  ${m.score.total} 分`, String(index));
     option.title = plan.label;
     els.planSelect.append(option);
   });
@@ -732,6 +771,7 @@ function resetPlanControls() {
 function renderCurrentView() {
   const courses = getVisibleCourses();
   const planned = state.activePlanIndex >= 0;
+  renderRules();
   renderRows(courses);
   els.viewTitle.textContent = planned ? `方案 ${state.activePlanIndex + 1}` : "候选教学班";
   els.countLabel.textContent = String(courses.length);
@@ -747,18 +787,18 @@ function renderCurrentView() {
 function totalCredits(courses) {
   const byCourse = new Map();
   for (const course of courses) {
-    const value = Number.parseFloat(String(course.credits || "").replace(/[^\d.]/g, ""));
+    const value = CourseScheduler.creditValue(course.credits);
     if (!Number.isFinite(value)) {
       continue;
     }
-    const key = String(course.courseName || "").trim().toLocaleLowerCase("zh-CN");
+    const key = ruleKey(course.courseName);
     byCourse.set(key, Math.max(byCourse.get(key) || 0, value));
   }
   return [...byCourse.values()].reduce((sum, value) => sum + value, 0);
 }
 
 function formatCredits(value) {
-  return Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/, "");
+  return String(Number(value.toPrecision(15)));
 }
 
 function sessionsFor(course) {
@@ -800,33 +840,50 @@ function normalized(value) {
 }
 
 function getCandidateCourses() {
+  return getInScopeCourses(true).filter(courseAllowed);
+}
+
+// Keep hidden and pinned-out classes in the editor so every choice is reversible.
+function getInScopeCourses(forPlanning = false) {
   const result = state.result;
   const fromPublic = result?.directPublic || result?.scope?.startsWith("校公选课");
   const filterGroups = state.courseGroups.length > 0 && !fromPublic;
-  const selected = selectedGroups();
+  const selected = forPlanning ? selectedGroups() : state.courseGroups.filter(group => state.selectedGroupKeys.has(group.key));
   const numbers = new Set(selected.map((group) => normalized(group.courseNumber)).filter(Boolean));
   const names = new Set(selected.map((group) => normalized(group.courseName)).filter(Boolean));
   const namesWithoutNumber = new Set(selected.filter((group) => !group.courseNumber).map((group) => normalized(group.courseName)));
-  return (result?.courses || []).filter((course) => {
+  const scraped = (result?.courses || []).filter((course) => {
     if (filterGroups) {
       const name = normalized(course.courseName);
       const number = normalized(course.courseNumber);
       if (number ? !numbers.has(number) && !namesWithoutNumber.has(name) : !names.has(name)) return false;
     }
-    if (state.deletedCourseKeys.has(courseKey(course))) return false;
-    return allowedCategory(course);
+    return true;
   });
+  return [...state.manualCourses, ...scraped];
 }
 
 function refreshAfterGroupSelection() {
   if (state.result?.directPublic) return;
   invalidatePlans();
   renderCurrentView();
+  const problem = ruleProblem(getCandidateCourses());
+  if (problem) setStatus(problem, "warn");
+  else if (state.ready) setStatus("已更新勾选，新增课程请先获取教学班。", "ok");
 }
 
 function teacherLabel(course) {
   const teacher = course.teacher || "";
   return course.classNumber && !teacher.startsWith("[") ? `[${course.classNumber}] ${teacher}` : teacher;
+}
+
+function timeLabel(course) {
+  const sessions = sessionsFor(course);
+  if (!sessions.length) return course.time || "时间待定";
+  return sessions.map((session) => {
+    const range = session.start === session.end ? session.start : `${session.start}–${session.end}`;
+    return `周${" 一二三四五六日"[session.day]} ${range}节  ${CourseScheduler.weekMaskLabel(session.weekMask)}`;
+  }).join("\n");
 }
 
 function renderRows(courses) {
@@ -835,34 +892,36 @@ function renderRows(courses) {
     const cell = els.courseRows.insertRow().insertCell();
     cell.colSpan = 4;
     cell.className = "empty";
-    cell.textContent = hasCourseEdits() ? "没有匹配的教学班，可尝试恢复全部。" : "请先在课程库勾选课程并获取教学班。";
+    cell.textContent = ruleProblem(courses) || (hasCourseEdits() ? "没有匹配的教学班，可尝试恢复屏蔽项。" : "请从课程库获取教学班，或到「排课要求」手动加课。");
     return;
   }
   for (const course of courses) {
     const row = els.courseRows.insertRow();
     const name = row.insertCell();
     name.textContent = course.courseName || "未命名课程";
+    const rule = state.rules.get(ruleKey(course.courseName));
+    if (rule?.mode === "required") name.prepend(ruleElement("span", "rule-marker", rule.pin ? "指定" : "必排"));
     const teacher = document.createElement("span");
     teacher.className = "group-detail";
     teacher.textContent = teacherLabel(course) || "教师待定";
     name.append(teacher);
     name.title = [course.courseNumber, course.courseCategory, course.courseNature].filter(Boolean).join(" · ");
     const time = row.insertCell();
-    const sessions = sessionsFor(course);
-    time.textContent = sessions.length
-      ? sessions.map((session) => {
-          const range = session.start === session.end ? session.start : `${session.start}–${session.end}`;
-          return `周${" 一二三四五六日"[session.day]} ${range}节  ${CourseScheduler.weekMaskLabel(session.weekMask)}`;
-        }).join("\n")
-      : course.time || "时间待定";
+    time.textContent = timeLabel(course);
     time.title = course.time || "";
-    row.insertCell().textContent = course.credits || "—";
+    row.insertCell().textContent = course.credits === 0 ? "0" : course.credits || "—";
     const button = document.createElement("button");
     button.className = "delete-course danger";
-    button.textContent = "×";
-    button.title = `从候选中排除 ${course.courseName} ${teacher.textContent}`;
+    button.textContent = rule?.pin ? "›" : "×";
+    button.title = rule?.pin ? `管理已指定的 ${course.courseName}` : `从候选中排除 ${course.courseName} ${teacher.textContent}`;
     button.setAttribute("aria-label", button.title);
-    button.addEventListener("click", () => deleteCourse(course));
+    button.addEventListener("click", () => {
+      if (!rule?.pin) return deleteCourse(course);
+      state.openRule = ruleKey(course.courseName);
+      els.ruleSearch.value = course.courseName;
+      els.ruleFilter.value = "all";
+      openPanel("rules");
+    });
     row.insertCell().append(button);
   }
 }
@@ -939,14 +998,16 @@ function setBusy(isBusy) {
   const blocked = isBusy || !state.ready;
   const candidates = getCandidateCourses();
   const planned = state.activePlanIndex >= 0;
+  const problem = updateRuleSummary(candidates);
   for (const element of [els.crawlPageLimit, els.crawlDelaySeconds, els.crawlCourseRegex, els.autoToggle,
     els.scanCourseGroups, els.scanAllPages, els.clearAllCache, els.clearGroupCache, els.selectAllGroups,
     els.clearAllGroups, els.strategySelect, els.planningMode, els.maxDaysSelect, els.earlyPolicySelect,
     els.eveningPolicySelect, ...categoryFilters.map((filter) => filter.element),
-    ...document.querySelectorAll("#groupList input, .delete-course")]) {
+    els.minCredits, els.maxCredits, els.addCourse,
+    ...document.querySelectorAll("#groupList input, .delete-course, #ruleList button")]) {
     element.disabled = blocked;
   }
-  els.generatePlans.disabled = blocked || !candidates.some((course) => sessionsFor(course).length);
+  els.generatePlans.disabled = blocked || Boolean(problem) || !candidates.some((course) => sessionsFor(course).length);
   els.resetCourseEdits.disabled = blocked || !hasCourseEdits();
   els.showCalendar.disabled = els.showCandidates.disabled = blocked || !planned;
   els.planSelect.disabled = els.downloadAllPlans.disabled = blocked || !state.planResult?.plans?.length;
@@ -969,7 +1030,9 @@ function deleteCourse(course) {
 function refreshAfterCourseEdit(message) {
   invalidatePlans();
   renderCurrentView();
-  setStatus(`${message}，剩余 ${getCandidateCourses().length} 个候选教学班`, "ok");
+  const candidates = getCandidateCourses();
+  const problem = ruleProblem(candidates);
+  setStatus(problem || `${message}，剩余 ${candidates.length} 个候选教学班`, problem ? "warn" : "ok");
 }
 
 function invalidatePlans(preservePlanCache = false) {
@@ -984,7 +1047,8 @@ function invalidatePlans(preservePlanCache = false) {
 }
 
 function hasCourseEdits() {
-  return state.excludedCategories.size > 0 || state.deletedCourseKeys.size > 0;
+  return state.excludedCategories.size > 0 || state.deletedCourseKeys.size > 0 ||
+    [...state.rules.values()].some(rule => rule.mode === "blocked");
 }
 
 function courseKey(course, legacy = false) {
@@ -1020,15 +1084,15 @@ function persistPlanSession() {
   if (!key || !state.ready) {
     return Promise.resolve();
   }
-  if (!plans.length || !state.result) {
+  if (!plans.length) {
     return storageSet({ [key]: { preferences: getPlanPreferences(), exportMode: state.exportMode } });
   }
 
   return storageSet({
     [key]: {
       version: chrome.runtime.getManifest().version,
-      resultScrapedAt: state.result.scrapedAt || "",
-      resultCourseCount: state.result.courses?.length || 0,
+      resultScrapedAt: state.result?.scrapedAt || "",
+      resultCourseCount: state.result?.courses?.length || 0,
       activePlanIndex: state.activePlanIndex,
       exportMode: state.exportMode,
       preferences: getPlanPreferences(),
@@ -1065,9 +1129,11 @@ function restorePlanSession(saved) {
   applyPlanPreferences(saved.preferences);
   state.exportMode = saved.exportMode === "minimal" ? "minimal" : "detailed";
   document.querySelector(`input[name="exportMode"][value="${state.exportMode}"]`).checked = true;
-  if (!state.result || !saved.planResult || saved.version !== chrome.runtime.getManifest().version
-    || saved.resultScrapedAt !== state.result.scrapedAt
-    || saved.resultCourseCount !== state.result.courses.length) return;
+  if (!saved.planResult || saved.version !== chrome.runtime.getManifest().version
+    || saved.resultScrapedAt !== (state.result?.scrapedAt || "")
+    || saved.resultCourseCount !== (state.result?.courses?.length || 0)
+    || ruleProblem(getCandidateCourses())
+    || !sameConstraints(saved.planResult.constraints, getScheduleConstraints())) return;
 
   const prepared = CourseScheduler.prepareCourseGroups(getCandidateCourses());
   const coursesByKey = new Map(prepared.groups.flatMap((group) =>
@@ -1082,6 +1148,12 @@ function restorePlanSession(saved) {
   if (plans[saved.activePlanIndex]) showPlan(saved.activePlanIndex);
   else els.planSelect.value = "";
   setStatus(`已恢复 ${plans.length} 份排课方案`, "ok");
+}
+
+// Chromium storage can reorder object properties across popup sessions.
+function sameConstraints(previous, current) {
+  return previous && Object.keys(previous).length === Object.keys(current).length &&
+    Object.entries(current).every(([key, value]) => JSON.stringify(previous[key]) === JSON.stringify(value));
 }
 
 function applyPlanPreferences(preferences = {}) {

@@ -1,0 +1,46 @@
+#manualCourse {
+  width: 500px;
+  max-width: calc(100% - 28px);
+  max-height: calc(100% - 28px);
+  padding: 18px 20px;
+  box-shadow: 0 10px 36px #12383830;
+}
+#manualCourse form { flex-direction: column; justify-content: flex-start; max-height: calc(100vh - 64px) }
+#manualTitle { font-size: 17px }
+#manualHint { margin: 3px 0 2px; font-size: 12px }
+.manual-info { display: grid; grid-template-columns: minmax(0, 1fr) 124px; gap: 9px 12px }
+.manual-info label { min-width: 0; font-size: 12px; color: var(--muted); cursor: text }
+#manualCourse input, #manualCourse select { width: 100%; height: 32px; padding: 0 8px; font-size: 13px; color: var(--ink) }
+.manual-info input { display: block; margin-top: 3px }
+#manualAddSlot { margin-left: auto }
+.manual-slots {
+  margin-top: -6px;
+  min-height: 110px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 32px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.manual-columns {
+  display: grid;
+  grid-template-columns: 64px 1fr 1fr 64px 22px;
+  align-items: center;
+  gap: 7px 9px;
+  padding: 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.manual-columns:first-child { position: sticky; top: 0; background: var(--surface); padding-top: 7px; padding-bottom: 4px; z-index: 1 }
+.manual-slot { padding-bottom: 10px }
+.manual-slot + .manual-slot { padding-top: 10px; border-top: 1px solid var(--border) }
+.manual-range { min-width: 0; display: flex; align-items: center; gap: 3px }
+#manualCourse .manual-range input { padding: 0 2px 0 5px; text-align: center }
+#manualCourse .manual-slot select { padding: 0 4px }
+#manualCourse .manual-slot button { font-size: 18px; padding: 0 }
+#manualCourse input[name=room] { grid-column: 1 / -2; height: 28px; font-size: 12px }
+#manualCourse [aria-invalid=true] { border-color: #c97337; background: #fff8ef }
+#manualError { color: #93411b; font-size: 12px; background: #fff4df; padding: 6px 9px; border-radius: 7px }
+.manual-buttons { justify-content: flex-end; padding-top: 3px }
+.manual-buttons button { min-width: 75px }

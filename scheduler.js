@@ -212,6 +212,10 @@
     return false;
   }
 
+  function courseNameKey(name) {
+    return normalize(name).toLocaleLowerCase("zh-CN");
+  }
+
   function prepareCourseGroups(courses) {
     const grouped = new Map();
     const namesWithInvalidTimes = new Map();
@@ -220,7 +224,7 @@
       if (!courseName) {
         continue;
       }
-      const key = courseName.toLocaleLowerCase("zh-CN");
+      const key = courseNameKey(courseName);
       const sessions = courseSessions(original).sort(compareSessions);
       if (!sessions.length) {
         namesWithInvalidTimes.set(key, courseName);
@@ -233,7 +237,8 @@
       const signature = scheduleKey(sessions);
       // Separate numbered sections even if teachers share the same time slot.
       const optionKey = JSON.stringify([
-        signature, normalize(original.courseNumber), normalize(original.courseTotalNumber), normalize(original.classNumber)
+        signature, normalize(original.courseNumber), normalize(original.courseTotalNumber), normalize(original.classNumber),
+        creditValue(original.credits)
       ]);
       const option = group.options.get(optionKey);
       if (option) {
@@ -260,11 +265,13 @@
 
   // Class numbers matter to the user but not to conflicts or scores. Search
   // each equivalent slot once so a large class cannot fill the entire beam.
-  function groupEquivalentOptions(group) {
+  function groupEquivalentOptions(group, requireCredits) {
     const slots = new Map();
     for (const option of group.options) {
-      const key = `${option.signature}:${parseCredits(option.course.credits)}`;
-      if (!slots.has(key)) slots.set(key, { ...option, classes: [] });
+      const credits = creditValue(option.course.credits);
+      if (requireCredits && credits === null) continue;
+      const key = `${option.signature}:${credits}`;
+      if (!slots.has(key)) slots.set(key, { ...option, credits: credits ?? 0, classes: [] });
       slots.get(key).classes.push(option.course);
     }
     return { ...group, options: [...slots.values()] };
@@ -285,36 +292,66 @@
   function generatePlans(courses, strategy = "compact", maxPlans = 8, constraints = {}) {
     const prepared = prepareCourseGroups(courses);
     const totalGroups = prepared.groups.length + prepared.skipped.length;
-    if (!prepared.groups.length) {
-      return { plans: [], skipped: prepared.skipped, groupCount: totalGroups, constraints };
+    const result = { plans: [], skipped: prepared.skipped, groupCount: totalGroups, constraints };
+    const fail = (reason) => ({ ...result, reason });
+    const min = creditBound(constraints.minCredits);
+    const max = creditBound(constraints.maxCredits);
+    if (min === null || max === null) return fail("请填写非负的学分数，或留空表示不限。");
+    if (min !== undefined && max !== undefined && min > max) return fail("最低学分不能高于最高学分。");
+    const requireCredits = min !== undefined || max !== undefined;
+    const limits = { ...constraints, minCredits: min ?? 0, maxCredits: max ?? Infinity };
+    const names = constraints.requiredCourseNames ?? [];
+    if (!Array.isArray(names) || names.some((name) => typeof name !== "string" || !normalize(name))) {
+      return fail("请检查必排课程名称。");
     }
+    const missing = new Map(names.map((name) => [courseNameKey(name), normalize(name)]));
+    const groups = prepared.groups.map((group) => ({
+      ...groupEquivalentOptions(group, requireCredits),
+      required: missing.delete(courseNameKey(group.courseName))
+    })).sort((a, b) => Number(b.required) - Number(a.required) || a.options.length - b.options.length);
+    if (missing.size) return fail(`必排课程「${missing.values().next().value}」缺少有效上课时间或不在候选中。`);
+    if (!groups.length) return fail("没有可排课的教学班，请检查上课时间。");
+    const unknown = groups.find((group) => group.required && !group.options.length);
+    if (unknown) return fail(`必排课程「${unknown.courseName}」缺少有效学分，请核对学分或取消学分限制。`);
 
-    const groups = prepared.groups.map(groupEquivalentOptions).sort((a, b) => a.options.length - b.options.length);
-    let states = [{ selected: [], skippedCourseNames: [], occupancy: new Map(), metrics: null }];
+    // Suffix bounds ignore clashes, so they only discard impossible totals.
+    // Alternatives within one course contribute at most one class's credits.
+    let availableCredits = 0;
+    let mandatoryCredits = 0;
+    for (let i = groups.length - 1; i >= 0; i -= 1) {
+      const group = groups[i];
+      group.maxRemaining = availableCredits;
+      group.minRemaining = mandatoryCredits;
+      const credits = group.options.map((option) => option.credits);
+      availableCredits = addCredits(availableCredits, Math.max(0, ...credits));
+      if (group.required) mandatoryCredits = addCredits(mandatoryCredits, Math.min(...credits));
+    }
+    if (mandatoryCredits > limits.maxCredits) return fail(`必排课程至少需要 ${mandatoryCredits} 学分，请提高最高学分或减少必排课。`);
+    if (availableCredits < limits.minCredits) return fail(`候选课程最多 ${availableCredits} 学分，请加入更多课程或降低最低学分。`);
+
+    let states = [{ selected: [], skippedCourseNames: [], occupancy: new Map(), credits: 0, metrics: null }];
     for (const group of groups) {
+      const canFinish = (credits) =>
+        (min === undefined || addCredits(credits, group.maxRemaining) >= min)
+        && (max === undefined || addCredits(credits, group.minRemaining) <= max);
       const next = [];
       for (const state of states) {
-        next.push({
-          selected: state.selected,
-          skippedCourseNames: [...state.skippedCourseNames, group.courseName],
-          occupancy: state.occupancy,
-          metrics: state.metrics
-        });
+        if (!group.required && canFinish(state.credits)) {
+          next.push({ ...state, skippedCourseNames: [...state.skippedCourseNames, group.courseName] });
+        }
         for (const option of group.options) {
-          if (!isOptionAllowed(state, option, constraints) || hasConflict(state.occupancy, option.sessions)) {
+          const credits = addCredits(state.credits, option.credits);
+          if (!canFinish(credits) || !isOptionAllowed(state, option, limits) || hasConflict(state.occupancy, option.sessions)) {
             continue;
           }
-          next.push(addOption(state, option));
+          next.push(addOption(state, option, credits));
         }
       }
-      states = pruneStates(next, strategy, constraints);
+      states = pruneStates(next, strategy, limits);
+      if (!states.length) break;
     }
 
-    const availableCredits = groups.reduce((sum, group) => {
-      const credits = group.options.map((option) => parseCredits(option.course.credits)).filter(Number.isFinite);
-      return sum + (credits.length ? Math.max(...credits) : 0);
-    }, 0);
-    const candidates = states.filter((state) => meetsFinalConstraints(state, constraints)).map((state) => {
+    const candidates = states.filter((state) => meetsFinalConstraints(state, limits)).map((state) => {
       const metrics = measureState(state);
       const score = scorePlan(metrics, totalGroups, availableCredits);
       return {
@@ -326,7 +363,7 @@
     });
     // Rank before truncating, so asking for one plan returns the top result.
     candidates.sort((left, right) => comparePlans(left, right, strategy));
-    const plans = [];
+    const plans = result.plans;
     const limit = Math.max(1, Math.floor(maxPlans) || 1);
     for (const { options, metrics, skippedCourses } of candidates) {
       const sorted = [...options].sort((a, b) => compareSessions(a.sessions[0], b.sessions[0]));
@@ -338,12 +375,27 @@
       if (plans.length === limit) break;
     }
 
-    return {
-      plans,
-      skipped: prepared.skipped,
-      groupCount: totalGroups,
-      constraints
-    };
+    if (plans.length) return result;
+    return fail(explainRequiredConflict(groups, limits) || "未找到符合要求的方案，请检查必排课、学分和时间限制。");
+  }
+
+  // Only name a pair when every eligible combination clashes, including
+  // teaching weeks. A failed search alone cannot establish a time conflict.
+  function explainRequiredConflict(groups, limits) {
+    const required = [];
+    for (const group of groups) {
+      if (!group.required) continue;
+      const choices = group.options.filter(option => isOptionAllowed({ occupancy: new Map() }, option, limits));
+      if (!choices.length) return `必排课《${group.courseName}》与上课天数或时段要求不符，请调整自定义排课条件。`;
+      for (const previous of required) {
+        const overlap = choices.every(a => previous.choices.every(b => a.sessions.some(x => b.sessions.some(y =>
+          x.day === y.day && x.start <= y.end && y.start <= x.end && (x.weekMask & y.weekMask)
+        ))));
+        if (overlap) return `必排课《${previous.name}》与《${group.courseName}》时间冲突，请换班或将其中一门改为备选。`;
+      }
+      required.push({ name: group.courseName, choices });
+    }
+    return "";
   }
 
   function isOptionAllowed(state, option, constraints) {
@@ -387,7 +439,7 @@
     return false;
   }
 
-  function addOption(state, option) {
+  function addOption(state, option, credits) {
     const occupancy = new Map(state.occupancy);
     for (const session of option.sessions) {
       for (let section = session.start; section <= session.end; section += 1) {
@@ -398,6 +450,7 @@
     return {
       selected: [...state.selected, option],
       skippedCourseNames: state.skippedCourseNames,
+      credits,
       occupancy,
       metrics: null
     };
@@ -407,19 +460,35 @@
     // Options are already deduplicated within each group. Two choices can
     // occupy identical slots while assigning them to different classes.
     if (states.length <= MAX_BEAM_WIDTH) return states;
-    return states
+    const ranked = states
       .map((state) => ({
         state,
         meetsRequirements: meetsFinalConstraints(state, constraints),
         score: scoreTuple(measureState(state), strategy)
       }))
-      .sort(compareScoredStates)
-      .slice(0, MAX_BEAM_WIDTH)
-      .map((item) => item.state);
+      .sort(compareScoredStates);
+    if (constraints.minCredits > 0) {
+      // A low-count subtotal may be the only way to hit an exact credit
+      // target later. Reserve one path per subtotal before filling by rank.
+      const subtotals = new Set();
+      const kept = new Set();
+      for (const { state } of ranked) {
+        if (subtotals.has(state.credits)) continue;
+        subtotals.add(state.credits);
+        kept.add(state);
+        if (kept.size === MAX_BEAM_WIDTH) break;
+      }
+      for (const { state } of ranked) {
+        if (kept.size === MAX_BEAM_WIDTH) break;
+        kept.add(state);
+      }
+      return [...kept];
+    }
+    return ranked.slice(0, MAX_BEAM_WIDTH).map((item) => item.state);
   }
 
   function meetsFinalConstraints(state, constraints) {
-    if (!state.selected.length) return false;
+    if (!state.selected.length || state.credits < constraints.minCredits || state.credits > constraints.maxCredits) return false;
     const metrics = measureState(state);
     return (constraints.earlyPolicy !== "require" || metrics.earlySessions > 0)
       && (constraints.eveningPolicy !== "require" || metrics.eveningSessions > 0);
@@ -544,7 +613,6 @@
     const eveningDays = [...daySections.entries()].filter(([, sections]) => [...sections].some((section) => section >= 11)).length;
     const lateStartDays = [...daySections.values()].filter((sections) => Math.min(...sections) >= 3).length;
     const occupiedSections = [...daySections.values()].reduce((sum, sections) => sum + sections.size, 0);
-    const selectedCredits = state.selected.reduce((sum, option) => sum + parseCredits(option.course.credits), 0);
     state.metrics = {
       selectedCount: state.selected.length,
       classDays: daySections.size,
@@ -562,15 +630,29 @@
       eveningDays,
       lateStartDays,
       occupiedSections,
-      selectedCredits,
+      selectedCredits: state.credits,
       density: totalSpan > 0 ? occupiedSections / totalSpan : 0
     };
     return state.metrics;
   }
 
-  function parseCredits(value) {
-    const number = Number.parseFloat(String(value || "").replace(/[^\d.]/g, ""));
-    return Number.isFinite(number) ? number : 0;
+  function creditValue(value) {
+    if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : null;
+    if (typeof value !== "string") return null;
+    const match = value.normalize("NFKC").trim().match(/^(?:学分\s*:?\s*)?(\d+(?:\.\d+)?|\.\d+)\s*(?:学分)?$/);
+    const number = match ? Number(match[1]) : NaN;
+    return Number.isFinite(number) ? number : null;
+  }
+
+  function creditBound(value) {
+    if (value == null || (typeof value === "string" && !value.trim())) return undefined;
+    return creditValue(value);
+  }
+
+  function addCredits(left, right) {
+    // Keep decimal totals such as 0.1 + 0.2 equal to their input bounds.
+    const sum = left + right;
+    return Number.isInteger(sum) ? sum : Number(sum.toPrecision(15));
   }
 
   function buildPlanLabel(index, metrics, strategy, score = null) {
@@ -600,6 +682,8 @@
 
   const api = {
     compactTime,
+    courseNameKey,
+    creditValue,
     courseScheduleSignature,
     generatePlans,
     matchesCategory,

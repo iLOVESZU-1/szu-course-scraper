@@ -277,3 +277,244 @@ test("popup recovers completed background scans once, then clears only this site
   assert.deepEqual(store[remote].groups, [group]);
   assert.equal(el("groupPicker").hidden, true);
 });
+
+function openPanelInPopup(popup, panel) {
+  popup.window.document.querySelector(`nav [data-panel="${panel}"]`).click();
+  assert.equal(popup.el(panel).hidden, false);
+}
+
+function setRuleInput(popup, id, value) {
+  const input = popup.el(id);
+  input.value = value;
+  input.dispatchEvent(new popup.window.Event("input", { bubbles: true }));
+}
+
+function courseRule(popup, name) {
+  const rows = [...popup.el("ruleList").querySelectorAll(".rule-item")];
+  const row = rows.find((item) => item.textContent.includes(name));
+  assert.ok(row, `missing rule for ${name}`);
+  return row;
+}
+
+function sectionRule(popup, name, teacher) {
+  let row = courseRule(popup, name);
+  if (!row.querySelector(".rule-class:not([hidden])")) {
+    row.querySelector(".rule-expand").click();
+    row = courseRule(popup, name);
+  }
+  const section = [...row.querySelectorAll(".rule-class")].find((item) => item.textContent.includes(teacher));
+  assert.ok(section, `missing class for ${teacher}`);
+  return section;
+}
+
+async function generateFromPopup(popup) {
+  openPanelInPopup(popup, "planner");
+  popup.el("generatePlans").click();
+  await settle();
+  // Scanning is disabled while the deferred solver runs, including unsuccessful attempts.
+  for (let i = 0; i < 100 && popup.el("scanCourseGroups").disabled; i++) await delay(10);
+  assert.equal(popup.el("scanCourseGroups").disabled, false);
+}
+
+test("rules combine a pinned class, required course, block and fractional credit bounds in every plan", async (t) => {
+  const store = {};
+  const minor = { courseName: "音乐欣赏", credits: "1.5", time: "星期三 7-8节" };
+  const rows = [
+    ...classes.map((c, i) => ({ ...c, classNumber: `0${i + 1}` })),
+    minor, { ...minor, courseName: "游泳" }, { ...minor, courseName: "素描" },
+    { courseName: "摄影", credits: "1", time: "星期四 9-10节" },
+    { courseName: "写作", credits: "1", time: "星期五 7-8节" }
+  ];
+  saveResult(store, resultFor(rows));
+  const popup = await openPopup(t, { store });
+  openPanelInPopup(popup, "rules");
+  sectionRule(popup, "数据结构", "乙老师").querySelector(".pin-class").click();
+  courseRule(popup, "摄影").querySelector('[data-mode="required"]').click();
+  courseRule(popup, "游泳").querySelector('[data-mode="blocked"]').click();
+  setRuleInput(popup, "minCredits", "5.5");
+  setRuleInput(popup, "maxCredits", "5.5");
+  for (const query of ["CS101", "乙老师", "数据结构"]) {
+    setRuleInput(popup, "ruleSearch", query);
+    assert.equal(popup.el("ruleList").querySelectorAll(".rule-item").length, 1);
+    courseRule(popup, "数据结构");
+  }
+  await generateFromPopup(popup);
+  const select = popup.el("planSelect");
+  const plans = [...select.options].filter((option) => option.value !== "");
+  assert.equal(plans.length, 2, popup.el("status").textContent);
+  for (const option of plans) {
+    select.value = option.value;
+    select.dispatchEvent(new popup.window.Event("change"));
+    const text = popup.el("courseRows").textContent;
+    assert.match(text, /乙老师/);
+    assert.match(text, /摄影/);
+    assert.match(text, /音乐欣赏|素描/);
+    assert.doesNotMatch(text, /甲老师|游泳|写作/);
+    assert.equal(popup.el("creditLabel").textContent, "5.5");
+  }
+  popup.window.close();
+
+  const reopened = await openPopup(t, { store });
+  assert.equal(reopened.el("planSelect").value, "1");
+  assert.equal(reopened.el("minCredits").value, "5.5");
+  assert.equal(reopened.el("maxCredits").value, "5.5");
+  reopened.el("showCandidates").click();
+  assert.doesNotMatch(reopened.el("courseRows").textContent, /甲老师|游泳/);
+  openPanelInPopup(reopened, "rules");
+  courseRule(reopened, "游泳").querySelector('[data-mode="optional"]').click();
+  assert.match(reopened.el("courseRows").textContent, /游泳/);
+  assert.equal(reopened.el("downloadAllPlans").disabled, true);
+  assert.equal(reopened.el("planSelect").disabled, true);
+  assert.ok([...popup.messages, ...reopened.messages].every((m) => ["UPDATE_CALENDAR", "CLOSE_CALENDAR"].includes(m.type)));
+});
+
+test("individual exclusions persist and can be restored without re-enabling another class", async (t) => {
+  const store = {};
+  saveResult(store, resultFor(classes));
+  const first = await openPopup(t, { store });
+  openPanelInPopup(first, "rules");
+  for (const teacher of ["甲老师", "乙老师"]) {
+    sectionRule(first, "数据结构", teacher).querySelector(".toggle-class").click();
+  }
+  assert.equal(first.el("generatePlans").disabled, true);
+  first.window.close();
+  const next = await openPopup(t, { store });
+  openPanelInPopup(next, "rules");
+  sectionRule(next, "数据结构", "甲老师").querySelector(".toggle-class").click();
+  assert.match(next.el("courseRows").textContent, /甲老师/);
+  assert.doesNotMatch(next.el("courseRows").textContent, /乙老师/);
+  assert.equal(next.el("generatePlans").disabled, false);
+});
+
+test("a missing pinned class after refresh cannot silently switch teachers or drop a required course", async (t) => {
+  const store = {};
+  const elective = { courseName: "素描", credits: "2", time: "星期四 3-4节" };
+  saveResult(store, resultFor([...classes, elective]));
+  const popup = await openPopup(t, { store });
+  openPanelInPopup(popup, "rules");
+  sectionRule(popup, "数据结构", "乙老师").querySelector(".pin-class").click();
+  await generateFromPopup(popup);
+  assert.match(popup.el("courseRows").textContent, /乙老师/);
+  popup.deliver(resultFor([classes[0], elective], { scrapedAt: "2026-02-01T00:00:00Z" }));
+  await generateFromPopup(popup);
+  assert.equal(popup.el("planSelect").disabled, true);
+  assert.equal(popup.el("showCalendar").disabled, true);
+  assert.equal(popup.el("downloadAllPlans").disabled, true);
+});
+
+test("zero and invalid credit limits reject plans, empty fields remove the bounds", async (t) => {
+  const store = {};
+  saveResult(store, resultFor(classes));
+  const popup = await openPopup(t, { store });
+  await generateFromPopup(popup);
+  assert.equal(popup.el("planSelect").disabled, false);
+  for (const [min, max] of [["", "0"], ["-1", "4"], ["4", "3"], ["3.5", ""]]) {
+    openPanelInPopup(popup, "rules");
+    setRuleInput(popup, "minCredits", min);
+    setRuleInput(popup, "maxCredits", max);
+    assert.equal(popup.el("showCalendar").disabled, true);
+    await generateFromPopup(popup);
+    assert.equal(popup.el("planSelect").disabled, true, `unexpected plan for ${min} to ${max}`);
+  }
+  openPanelInPopup(popup, "rules");
+  setRuleInput(popup, "minCredits", "");
+  await generateFromPopup(popup);
+  assert.equal(popup.el("planSelect").disabled, false);
+  assert.equal(popup.el("creditLabel").textContent, "3");
+});
+
+test("manual-only plans survive reopening and reserve their time against later website results", async (t) => {
+  const store = {};
+  const first = await openPopup(t, { store });
+  openPanelInPopup(first, "rules");
+  // jsdom does not provide the native modal methods. Exercise the real form and save handler.
+  const { HTMLDialogElement, Event } = first.window;
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new Event("close"));
+  };
+  first.el("addCourse").click();
+  const fields = first.el("manualCourse").querySelector("form").elements;
+  fields.courseName.value = "自习";
+  fields.credits.value = "1.5";
+  fields.day.value = "1";
+  fields.start.value = "3";
+  fields.end.value = "4";
+  first.el("manualSave").click();
+  await settle();
+  assert.equal(first.el("manualCourse"), null);
+  await generateFromPopup(first);
+  assert.equal(first.el("planSelect").value, "0");
+  assert.match(first.el("courseRows").textContent, /自习/);
+  first.window.close();
+  const reopened = await openPopup(t, { store });
+  assert.equal(reopened.el("planSelect").value, "0");
+  assert.equal(reopened.el("creditLabel").textContent, "1.5");
+  reopened.deliver(resultFor(classes));
+  await generateFromPopup(reopened);
+  assert.equal(reopened.el("planSelect").value, "0");
+  assert.match(reopened.el("courseRows").textContent, /自习/);
+  assert.match(reopened.el("courseRows").textContent, /乙老师/);
+  assert.doesNotMatch(reopened.el("courseRows").textContent, /甲老师/);
+  assert.equal(reopened.el("creditLabel").textContent, "4.5");
+  assert.ok([...first.messages, ...reopened.messages].every((m) => ["UPDATE_CALENDAR", "CLOSE_CALENDAR"].includes(m.type)));
+});
+
+test("blocked courses stay out of scans and restoring blocks preserves pins and the credit target", async (t) => {
+  const second = { ...group, key: "MA", courseNumber: "MA", courseName: "数学", time: "星期三 3-4节" };
+  const store = {
+    "courseScraper:groups:bkxk.szu.edu.cn": { groups: [group, second], selectedGroupKeys: [group.key, second.key] }
+  };
+  saveResult(store, resultFor([...classes, second]));
+  const popup = await openPopup(t, { store, replies: { EXPAND_SELECTED_COURSES: { ok: false, error: "测试" } } });
+  openPanelInPopup(popup, "rules");
+  sectionRule(popup, "数据结构", "乙老师").querySelector(".pin-class").click();
+  setRuleInput(popup, "maxCredits", "3");
+  courseRule(popup, "数学").querySelector('[data-mode="blocked"]').click();
+  openPanelInPopup(popup, "library");
+  popup.el("expandAndScrape").click();
+  await settle();
+  assert.deepEqual(popup.messages.at(-1).payload.selectedGroupKeys, [group.key]);
+  popup.el("resetCourseEdits").click();
+  await settle();
+  assert.match(popup.el("courseRows").textContent, /数学/);
+  await generateFromPopup(popup);
+  assert.match(popup.el("courseRows").textContent, /乙老师/);
+  assert.doesNotMatch(popup.el("courseRows").textContent, /甲老师|数学/);
+  const saved = store["courseScraper:plans:bkxk.szu.edu.cn"].planResult;
+  saved.constraints = Object.fromEntries(Object.entries(saved.constraints).reverse());
+  const reopened = await openPopup(t, { store });
+  assert.equal(reopened.el("planSelect").value, "0");
+  assert.equal(reopened.el("maxCredits").value, "3");
+});
+
+test("manual course edit and removal keep the old plan invalid and clear only the local rule", async (t) => {
+  const store = {};
+  saveResult(store, resultFor(classes));
+  const popup = await openPopup(t, { store });
+  const { el, window } = popup;
+  const dialog = el("confirmClear");
+  dialog.showModal = () => { dialog.open = true; };
+  window.ManualCourse.open = ({ course, onSave }) => onSave({
+    courseName: course ? "实践二" : "实践一", credits: "1", teacher: "", time: "周五 1-2节"
+  });
+  openPanelInPopup(popup, "rules");
+  el("addCourse").click();
+  await generateFromPopup(popup);
+  assert.match(el("courseRows").textContent, /实践一/);
+  openPanelInPopup(popup, "rules");
+  courseRule(popup, "实践一").querySelector(".edit-manual").click();
+  assert.equal(el("showCalendar").disabled, true);
+  assert.doesNotMatch(el("ruleList").textContent, /实践一/);
+  courseRule(popup, "实践二").querySelector(".remove-manual").click();
+  await dialog.onclose();
+  courseRule(popup, "实践二").querySelector(".remove-manual").click();
+  dialog.returnValue = "yes";
+  await dialog.onclose();
+  await settle();
+  const restored = await openPopup(t, { store });
+  await generateFromPopup(restored);
+  assert.doesNotMatch(restored.el("courseRows").textContent, /实践/);
+  assert.equal(restored.el("creditLabel").textContent, "3");
+});

@@ -278,3 +278,103 @@ test("scores plans by weighted comfort metrics", () => {
   assert.ok(early.earlyComfort < late.earlyComfort);
   assert.ok(Number.isFinite(early.total));
 });
+
+test("distinguishes zero credits from malformed or unknown credits", () => {
+  for (const [input, expected] of [[0, 0], ["0", 0], [" ３．５ 学分 ", 3.5], ["学分：2.25", 2.25], [".5", 0.5]]) {
+    assert.equal(scheduler.creditValue(input), expected);
+  }
+  for (const invalid of [undefined, null, false, "", " ", "未知", "16学时", "2+3", "1.2.3", "-1", -1, Infinity, NaN]) {
+    assert.equal(scheduler.creditValue(invalid), null);
+  }
+});
+
+test("blank limits preserve ordinary courses, explicit bounds omit unknown credits and keep zero", () => {
+  const unknown = course("A", "周一 1-2节");
+  const zero = { ...unknown, credits: 0, classNumber: "01" };
+  const positive = { ...course("B", "周二 1-2节"), credits: 2 };
+  const free = scheduler.generatePlans([unknown, positive], "compact", 8, { minCredits: "", maxCredits: null });
+  assert.equal(free.plans[0].courses.length, 2);
+  const limited = scheduler.generatePlans([unknown, zero, positive], "compact", 8, { maxCredits: 0 });
+  assert.equal(limited.plans.length, 1);
+  assert.deepEqual(limited.plans[0].courses, [zero]);
+  assert.equal(limited.plans[0].metrics.selectedCredits, 0);
+  const excluded = scheduler.generatePlans([unknown, positive], "compact", 8, { minCredits: 0 });
+  assert.deepEqual(excluded.plans.map((p) => p.skippedCourses), [["A"]]);
+  assert.deepEqual(excluded.skipped, []);
+  const required = scheduler.generatePlans([unknown, positive], "compact", 8, { maxCredits: 5, requiredCourseNames: ["A"] });
+  assert.deepEqual(required.plans, []);
+  assert.match(required.reason, /A.*学分/);
+});
+
+test("every plan respects decimal credit bounds, including exact totals and differing class credits", () => {
+  const a = { ...course("A", "周一 1-2节"), credits: "0.1" };
+  const b = { ...course("B", "周二 1-2节"), credits: "0.2 学分" };
+  const oversize = { ...b, credits: "2.5" };
+  const c = { ...course("C", "周三 7-8节"), credits: "0.3" };
+  const constraints = Object.freeze({ minCredits: "0.3", maxCredits: 0.3 });
+  const outcome = scheduler.generatePlans([a, oversize, b, c], "compact", 8, constraints);
+  assert.equal(outcome.constraints, constraints);
+  assert.deepEqual(outcome.plans.map((p) => p.courses), [[a, b], [c]]);
+  assert.ok(outcome.plans.every((p) => p.metrics.selectedCredits === 0.3));
+  const lowerOnly = scheduler.generatePlans([a, b, oversize], "compact", 8, { minCredits: 2.5 });
+  assert.deepEqual(lowerOnly.plans.map((p) => p.metrics.selectedCredits), [2.6, 2.5]);
+});
+
+test("required names are normalized, deduplicated and enforced in every strategy", () => {
+  const necessary = { ...course("Web 编程", "周一 1-2节"), credits: 2 };
+  const alternate = { ...necessary, time: "周二 1-2节" };
+  const other = { ...course("数学", "周一 1-2节"), credits: 1.5 };
+  const optional = { ...course("英语", "周三 3-4节"), credits: 1 };
+  for (const strategy of ["compact", "max-courses", "no-early"]) {
+    const { plans } = scheduler.generatePlans([necessary, alternate, other, optional], strategy, 8, {
+      requiredCourseNames: ["  WEB   编程 ", "web 编程", "数学"], minCredits: 3.5, maxCredits: 4.5
+    });
+    assert.deepEqual(plans.map((p) => p.courses), [[other, alternate, optional], [other, alternate]]);
+    assert.deepEqual(plans.map((p) => p.metrics.selectedCredits), [4.5, 3.5]);
+  }
+});
+
+test("beam pruning preserves low subtotals needed for a later exact target", () => {
+  const many = Array.from({ length: 14 }, (_, i) => ({
+    ...course(`C${i}`, `周一 ${i + 1}节`), credits: 1
+  }));
+  const exact = { ...course("Z", "周二 1-2节"), credits: 4.5 };
+  const result = scheduler.generatePlans([...many, exact], "compact", 8, { minCredits: 4.5, maxCredits: 4.5 });
+  assert.deepEqual(result.plans.map((plan) => plan.courses), [[exact]]);
+});
+
+test("required clash messages identify the pair only when no eligible classes can coexist", () => {
+  const a = course("甲", "1-17周(单) 周一 1-2节");
+  const b = course("乙", "周一 2-3节");
+  const alt = course("乙", "2-16周(双) 周一 1-2节");
+  const rules = { requiredCourseNames: ["甲", "乙"] };
+  const clash = scheduler.generatePlans([a, b], "compact", 8, rules);
+  assert.match(clash.reason, /甲.*乙|乙.*甲/);
+  assert.match(clash.reason, /时间冲突/);
+  assert.equal(scheduler.generatePlans([a, b, alt], "compact", 8, rules).plans.length, 1);
+  const early = scheduler.generatePlans([a, b], "compact", 8, { ...rules, earlyPolicy: "forbid" });
+  assert.match(early.reason, /时段/);
+});
+
+test("unavailable or conflicting required courses never yield a partial success", () => {
+  const courses = [
+    { ...course("A", "周一 1-2节"), credits: "1" },
+    { ...course("B", "周一 1-2节"), credits: "1" },
+    { ...course("C", "周二 3-4节"), credits: "2" },
+    course("D", "时间待定")
+  ];
+  for (const constraints of [
+    { requiredCourseNames: ["消失的课"] }, { requiredCourseNames: ["D"] },
+    { requiredCourseNames: ["A", "B"] }, { requiredCourseNames: ["C"], maxCredits: 1 },
+    { requiredCourseNames: ["A"], earlyPolicy: "forbid" },
+    { requiredCourseNames: ["A", "C"], maxDays: 1 },
+    { requiredCourseNames: "A" }, { requiredCourseNames: [""] },
+    { minCredits: 4 }, { minCredits: 5 }, { minCredits: 2, maxCredits: 1.5 },
+    { minCredits: -1 }, { maxCredits: "bad" }, { maxCredits: 0 }
+  ]) {
+    const outcome = scheduler.generatePlans(courses, "compact", 8, constraints);
+    assert.deepEqual(outcome.plans, [], JSON.stringify(constraints));
+    assert.ok(outcome.reason);
+    assert.deepEqual(outcome.skipped, ["D"]);
+  }
+});
