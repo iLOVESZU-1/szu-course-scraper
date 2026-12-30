@@ -193,6 +193,35 @@ els.clearGroupCache.addEventListener("click", () => confirmClear("清空课程�
 
 els.clearAllCache.addEventListener("click", () => confirmClear("清空本站缓存", "将清空本站课程、手动添加的课、勾选、排课要求及方案。教务系统中的志愿保持不变。", clearAllCourseCache));
 
+els.showEnrollment.addEventListener("click", async () => {
+  const plan = state.planResult?.plans[state.activePlanIndex];
+  if (!state.ready || state.busy || !plan?.courses.length) return;
+  if (!chrome.runtime.getManifest().content_scripts?.[0]?.js?.includes("enrollment-flow.js")) {
+    setStatus("请在扩展管理页重新加载深大排课助手，再刷新选课页。", "warn");
+    return;
+  }
+  // The page gets just the currently selected combination. No raw webpage,
+  // rule set, alternate classes, storage token or URL is sent with it.
+  const courses = plan.courses.map(course => ({
+    courseNumber: course.courseNumber, courseTotalNumber: course.courseTotalNumber,
+    courseName: course.courseName, classNumber: course.classNumber, teacher: course.teacher,
+    time: course.time, weeks: course.weeks, sections: course.sections, credits: course.credits,
+    manual: Boolean(course.manualSlots || course.source === "手动添加")
+  }));
+  try {
+    setBusy(true);
+    const reply = await sendToActiveTab("SHOW_ENROLLMENT", {
+      label: els.viewTitle.textContent, host: state.currentHost, courses
+    });
+    if (!reply?.ok || !reply.opened) throw new Error(reply?.error || "请重新加载新版扩展并打开选课列表。");
+    setStatus("网页已打开按表选课。请在左侧核对班级，再确认选课或开启余位监测。", "ok");
+  } catch (error) {
+    setStatus(error.message || "打开按表选课失败，请重新加载插件。", "warn");
+  } finally {
+    setBusy(false);
+  }
+});
+
 els.showCalendar.addEventListener("click", async () => {
   if (state.activePlanIndex < 0) {
     setStatus("请先生成并选择一个排课方案", "warn");
@@ -779,7 +808,7 @@ function updateResult(result, showStatus = true, preservePlanCache = false) {
   invalidatePlans(preservePlanCache);
   renderCurrentView();
   renderCourseGroups();
-  els.timeLabel.textContent = result?.scrapedAt ? `更新于 ${formatTime(result.scrapedAt)} · 不提交选课` : "仅供排课参考，不提交选课";
+  els.timeLabel.textContent = result?.scrapedAt ? `更新于 ${formatTime(result.scrapedAt)} · 排课不会自动选课` : "排课不会自动选课";
   if (showStatus) {
     const candidates = getCandidateCourses();
     const problem = ruleProblem(candidates);
@@ -948,7 +977,7 @@ function populateVariants(plan, index) {
   els.variantSelect.title = els.variantSelect.selectedOptions[0]?.textContent || "";
 }
 
-function showPlan(index) {
+function showPlan(index, restoring = false) {
   const plan = state.planResult?.plans?.[index];
   if (!plan) return;
   state.activePlanIndex = index;
@@ -956,7 +985,7 @@ function showPlan(index) {
   populateVariants(plan, index);
   renderCurrentView();
   persistPlanSession();
-  refreshCalendarPreview();
+  if (!restoring) refreshCalendarPreview();
   const m = plan.metrics;
   const days = m.peakDays > m.classDays ? `常规 ${m.classDays} 天，最忙 ${m.peakDays} 天` : `常规每周 ${m.classDays} 天`;
   const missed = plan.skippedCourses?.length ? ` · 未排入 ${plan.skippedCourses.length} 门` : "";
@@ -1233,6 +1262,8 @@ function setBusy(isBusy) {
   els.generatePlans.disabled = blocked || Boolean(problem) || !candidates.some((course) => sessionsFor(course).length);
   els.resetCourseEdits.disabled = blocked || !hasCourseEdits();
   els.showCalendar.disabled = els.showCandidates.disabled = blocked || !planned;
+  els.showEnrollment.hidden = !planned;
+  els.showEnrollment.disabled = blocked || !planned;
   els.planSelect.disabled = els.downloadAllPlans.disabled = blocked || !state.planResult?.plans?.length;
   els.variantSelect.disabled = blocked || !planned || els.variantRow.hidden;
   els.extraWeeks.disabled = blocked || !Number(els.maxDaysSelect.value);
@@ -1361,7 +1392,11 @@ function restorePlanSession(saved) {
   applyPlanPreferences(saved.preferences);
   state.exportMode = saved.exportMode === "minimal" ? "minimal" : "detailed";
   document.querySelector(`input[name="exportMode"][value="${state.exportMode}"]`).checked = true;
-  if (!saved.planResult || saved.version !== chrome.runtime.getManifest().version
+  // The 0.10 layout schema is unchanged. Retain the user's chosen section
+  // combination across this upgrade when every course key still matches.
+  if (!Array.isArray(saved.planResult?.plans) || ![chrome.runtime.getManifest().version, "0.10.0"].includes(saved.version)
+    || !saved.planResult.plans.every(plan => Number.isInteger(plan?.layoutIndex) && Number.isInteger(plan.variantIndex)
+      && Array.isArray(plan.metrics?.dayCounts) && Array.isArray(plan.courseKeys))
     || saved.resultScrapedAt !== (state.result?.scrapedAt || "")
     || saved.resultCourseCount !== (state.result?.courses?.length || 0)
     || ruleProblem(getCandidateCourses())
@@ -1377,7 +1412,7 @@ function restorePlanSession(saved) {
   if (!plans.length || plans.length !== saved.planResult.plans.length) return;
   state.planResult = { ...saved.planResult, plans };
   populatePlanSelect(plans);
-  if (plans[saved.activePlanIndex]) showPlan(saved.activePlanIndex);
+  if (plans[saved.activePlanIndex]) showPlan(saved.activePlanIndex, true);
   else els.planSelect.value = "";
   setStatus(planStatus("已恢复", plans), "ok");
 }
@@ -1469,7 +1504,7 @@ function injectContentScript() {
     chrome.scripting.executeScript(
       {
         target: { tabId: state.activeTabId },
-        files: ["scheduler.js", "content-script.js"]
+        files: chrome.runtime.getManifest().content_scripts[0].js
       },
       () => {
         const error = chrome.runtime.lastError;

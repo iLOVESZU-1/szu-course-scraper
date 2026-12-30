@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "深大排课助手 · Course Scraper",
-  "version": "0.10.0",
-  "description": "读取深大课程，按整天或单节指定有课、无课，设置必排课、屏蔽班级和学分，优先连休，按时间布局比较不同班级，支持逐周预览和导出。",
+  "version": "0.11.0",
+  "description": "读取深大课程，指定时段和学分，优先连休，比较班级组合。按课表定位目标班，逐班确认选课或监测余位，可选有位时点击一次。",
   "permissions": ["activeTab", "storage", "scripting"],
   "icons": {
     "16": "icons/icon16.png",
@@ -22,7 +22,7 @@
         "https://bkxk.szu.edu.cn/*",
         "https://bkxk.webvpn.szu.edu.cn/*"
       ],
-      "js": ["scheduler.js", "content-script.js"],
+      "js": ["scheduler.js", "enrollment-match.js", "enrollment-panel.js", "enrollment-flow.js", "content-script.js"],
       "run_at": "document_idle"
     }
   ]

@@ -165,6 +165,7 @@
         <h2 id="viewTitle">候选教学班</h2>
         <span><strong id="countLabel">0</strong> <span id="countUnit">个班</span> · <strong id="creditLabel">0</strong> 学分</span>
         <button class="link pending" hidden></button>
+        <button id="showEnrollment" title="在网页核对所选组合，逐班选课或监测余位" hidden disabled>按表选课 / 抢课</button>
         <button id="showCandidates" class="link" disabled>返回候选</button>
       </div>
       <div class="line filter-line">
@@ -206,7 +207,7 @@
   <footer>
     <div class="status" id="status" role="status">正在连接选课页</div>
     <div class="line footnote">
-      <span id="timeLabel">仅供排课参考，不提交选课</span>
+      <span id="timeLabel">排课不会自动选课</span>
       <button id="clearAllCache" class="link danger" disabled>清空缓存</button>
     </div>
   </footer>

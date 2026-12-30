@@ -99,7 +99,7 @@ async function openPopup(t, { url = courseUrl, store = {}, replies = {} } = {}) 
 
 test("an unrelated site cannot trigger a scan, automatic reading or script injection", async (t) => {
   const { el, window, messages, injections } = await openPopup(t, { url: "https://bkxk.szu.edu.cn.example.org/" });
-  for (const id of ["autoToggle", "scanCourseGroups", "scanAllPages", "expandAndScrape", "expandAllPages", "showCalendar"]) {
+  for (const id of ["autoToggle", "scanCourseGroups", "scanAllPages", "expandAndScrape", "expandAllPages", "showCalendar", "showEnrollment"]) {
     assert.equal(el(id).disabled, true, id);
     el(id).click();
   }
@@ -472,6 +472,49 @@ test("equivalent times get a second selector, different layouts and preview rema
   changeSelect(reopened, "planSelect", multiple.value === "0" ? "1" : "0");
   assert.equal(reopened.el("variantRow").hidden, true);
   assert.match(reopened.el("courseRows").textContent, /乙老师/);
+});
+
+test("enrollment opens only the selected timetable, even after upgrading, and never starts automatically", async t => {
+  const store = {};
+  const courses = ["01", "02"].map((classNumber, i) => ({
+    ...classes[0], classNumber, teacher: "教师" + i, rawText: "不要发送原文"
+  }));
+  saveResult(store, resultFor(courses));
+  const prior = await openPopup(t, { store });
+  assert.equal(prior.el("showEnrollment").disabled, true);
+  await generateFromPopup(prior);
+  changeSelect(prior, "variantSelect", "1");
+  assert.ok(!prior.messages.some(m => m.type === "SHOW_ENROLLMENT"));
+  store["courseScraper:plans:bkxk.szu.edu.cn"].version = "0.10.0";
+  const popup = await openPopup(t, { store, replies: { SHOW_ENROLLMENT: { ok: true, opened: true } } });
+  assert.equal(popup.el("variantSelect").value, "1");
+  assert.deepEqual(popup.messages, []);
+  popup.el("showEnrollment").click();
+  await settle();
+  assert.equal(popup.messages.length, 1);
+  const { type, payload } = popup.messages[0];
+  assert.equal(type, "SHOW_ENROLLMENT");
+  assert.equal(payload.host, "bkxk.szu.edu.cn");
+  assert.equal(payload.courses.length, 1);
+  assert.equal(payload.courses[0].classNumber, "02");
+  assert.equal(payload.courses[0].teacher, "教师1");
+  assert.equal(payload.courses[0].rawText, undefined);
+  assert.match(payload.label, /布局 1 · 组合 2/);
+  popup.el("showCandidates").click();
+  assert.equal(popup.el("showEnrollment").hidden, true);
+  assert.equal(popup.messages.at(-1).type, "CLOSE_CALENDAR");
+});
+
+test("a popup updated on disk directs old extensions to reload before contacting the page", async t => {
+  const store = {};
+  saveResult(store, resultFor(classes));
+  const popup = await openPopup(t, { store });
+  popup.window.chrome.runtime.getManifest = () => ({version: "0.10.0", content_scripts: [{js:["scheduler.js", "content-script.js"]}]});
+  await generateFromPopup(popup);
+  popup.el("showEnrollment").click();
+  await settle();
+  assert.match(popup.el("status").textContent, /重新加载/);
+  assert.ok(!popup.messages.some(m => m.type === "SHOW_ENROLLMENT"));
 });
 
 test("individual exclusions persist and can be restored without re-enabling another class", async (t) => {

@@ -46,6 +46,8 @@
 
   let picker = null;
   let activeExpandJob = null;
+  let enrollment = null;
+  const attempted = new Set();
   let popupRequested = false;
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -66,7 +68,32 @@
   setTimeout(checkAutoScrape, 700);
 
   async function handleMessage(message) {
+    // Scanning, changing combinations, or opening a preview ends the
+    // previous target session. No action survives a change of timetable.
+    if (enrollment) {
+      enrollment.close();
+      enrollment = null;
+    }
     switch (message.type) {
+      case "SHOW_ENROLLMENT": {
+        if (message.source !== POPUP_SOURCE || message.payload?.host !== location.host) {
+          throw new Error("站点或扩展版本已变化，请重新打开插件。");
+        }
+        if (activeExpandJob || picker) throw new Error("请先结束当前课程读取。");
+        ensureSessionActive();
+        const { courses, label } = message.payload;
+        if (!Array.isArray(courses) || !courses.length || courses.some(course => !course?.courseName)) {
+          throw new Error("请先选择有效的课表组合。");
+        }
+        calendarPreview?.panel.remove();
+        calendarPreview = null;
+        enrollment = PlanEnrollment.open({ courses, label, attempted }, {
+          isVisible, parseStructuredCourseRow, extractSzuTeachingClassCards,
+          isTeachingClassTrigger, isCourseDetailControl, clickElementSafely,
+          findPageControl, dispatchPageClick, pageSignature, waitForPageChange, ensureSessionActive, sleep
+        });
+        return { ok: true, opened: true };
+      }
       case "EXPAND_ALL":
       case "EXPAND_DETAILS":
       case "EXPAND_SCRAPE":
