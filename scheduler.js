@@ -287,7 +287,7 @@
     return normalize(name).toLocaleLowerCase("zh-CN");
   }
 
-  function prepareCourseGroups(courses) {
+  function prepareCourseGroups(courses, distinguishTeachers = false) {
     const grouped = new Map();
     const namesWithInvalidTimes = new Map();
     for (const original of courses || []) {
@@ -309,6 +309,8 @@
       // Separate numbered sections even if teachers share the same time slot.
       const optionKey = JSON.stringify([
         signature, normalize(original.courseNumber), normalize(original.courseTotalNumber), normalize(original.classNumber),
+        // Without class IDs only the teacher identifies the preferred choice.
+        distinguishTeachers && !normalize(original.classNumber) ? normalize(original.teacher) : "",
         creditValue(original.credits)
       ]);
       const option = group.options.get(optionKey);
@@ -334,15 +336,18 @@
     };
   }
 
-  // Class numbers matter to the user but not to conflicts or scores. Search
-  // each equivalent slot once so a large class cannot fill the entire beam.
-  function groupEquivalentOptions(group, requireCredits) {
+  // A preferred teacher changes the score, even for a class in the same
+  // slot. Keep all classes of equal cost together to bound the search.
+  function groupEquivalentOptions(group, requireCredits, flex) {
     const slots = new Map();
     for (const option of group.options) {
       const credits = creditValue(option.course.credits);
       if (requireCredits && credits === null) continue;
-      const key = `${option.signature}:${credits}`;
-      if (!slots.has(key)) slots.set(key, { ...option, credits: credits ?? 0, classes: [] });
+      const preferred = Boolean(flex?.preferTeachers.size && normalize(option.course.teacher)
+        .split(/[、,，/;；|]+|(?<=\p{Script=Han})\s+(?=\p{Script=Han})/u)
+        .some(name => flex.preferTeachers.has(courseNameKey(name))));
+      const key = `${option.signature}:${credits}:${preferred}`;
+      if (!slots.has(key)) slots.set(key, { ...option, preferred, credits: credits ?? 0, classes: [] });
       slots.get(key).classes.push(option.course);
     }
     return { ...group, options: [...slots.values()] };
@@ -395,7 +400,7 @@
 
   // Visit distinct course selections in rank order before returning more
   // teachers for any one selection. Never materialize a Cartesian product.
-  function* layoutVariants(layout) {
+  function* balancedVariants(layout) {
     const selections = new Map();
     for (const candidate of layout) {
       if (!selections.has(candidate.names)) selections.set(candidate.names, []);
@@ -412,6 +417,23 @@
         }
       }
       streams = remaining;
+    }
+  }
+
+  function* layoutVariants(layout) {
+    if (layout[0].metrics.flexScore === undefined) {
+      yield* balancedVariants(layout);
+      return;
+    }
+    // Rotate courses within each score tier so a lower-scored teacher
+    // cannot displace the other preferred classes in a short submenu.
+    for (let start = 0; start < layout.length;) {
+      const { selectedCount, flexScore } = layout[start].metrics;
+      let end = start + 1;
+      while (end < layout.length && layout[end].metrics.selectedCount === selectedCount &&
+        layout[end].metrics.flexScore === flexScore) end++;
+      yield* balancedVariants(layout.slice(start, end));
+      start = end;
     }
   }
 
@@ -446,8 +468,71 @@
     return result;
   }
 
+  const FLEX_BOUNDS = {
+    minCourses: [0, 200], maxCourses: [1, 200], maxDaily: [1, 30], maxConsecutive: [1, 30],
+    maxGap: [0, 29], minBreak: [0, 7], maxEarlyDays: [0, 7], maxEveningDays: [0, 7]
+  };
+  const FLEX_LISTS = ["preferCourses", "preferTeachers", "preferSlots", "avoidSlots"];
+  const validSlot = value => typeof value === "string" && /^[1-7]:([1-9]|[12]\d|30)$/.test(value);
+  const validNames = names => Array.isArray(names) && names.every(name => typeof name === "string" && normalize(name));
+
+  function prepareFlex(limits) {
+    const input = limits.flex;
+    if (input == null) return "";
+    if (typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key =>
+      !Object.hasOwn(FLEX_BOUNDS, key) && !FLEX_LISTS.includes(key) && key !== "groups"
+    )) return "请检查自定义排课条件。";
+    const flex = { ...input, groups: [] };
+    for (const [key, [lo, hi]] of Object.entries(FLEX_BOUNDS)) {
+      if (Object.hasOwn(input, key) && (!Number.isInteger(input[key]) || input[key] < lo || input[key] > hi)) {
+        return "自定义排课的门数、节数或天数无效，请核对要求。";
+      }
+    }
+    if (flex.minCourses > flex.maxCourses) return "最低课程门数不能高于最高门数。";
+    for (const key of FLEX_LISTS) {
+      const values = Object.hasOwn(input, key) ? input[key] : [];
+      if (!validNames(values)) return "请检查偏好列表。";
+      if (key.endsWith("Slots") && !values.every(validSlot)) return "请检查偏好时段的星期和节次。";
+      flex[key] = new Set(values.map(courseNameKey));
+    }
+    for (const slot of flex.preferSlots) {
+      if (flex.avoidSlots.has(slot)) return targetLabel(slot) + "同时要求优先和避开，请修改偏好。";
+    }
+    if (Object.hasOwn(input, "groups") && !Array.isArray(input.groups)) return "请检查课程组合。";
+    for (const rule of input.groups || []) {
+      if (!validNames(rule?.names) || !rule.names.length ||
+        Object.keys(rule).some(key => !["names", "min", "max"].includes(key))) return "请检查课程组合的名称与门数。";
+      const names = new Set(rule.names.map(courseNameKey));
+      const { min = 0, max = names.size } = rule;
+      if (!Number.isInteger(min) || !Number.isInteger(max) || min < 0 || min > max || max > names.size) {
+        return "请检查课程组合的门数范围。";
+      }
+      flex.groups.push({ names, min, max, remaining: 0 });
+    }
+    flex.daily = ["maxDaily", "maxConsecutive", "maxGap", "maxEarlyDays", "maxEveningDays"].some(key => key in flex);
+    flex.scored = FLEX_LISTS.some(key => flex[key].size);
+    limits.flex = flex;
+    return "";
+  }
+
+  function quotaCount(state, quota) {
+    let count = 0;
+    for (const option of state.selected) if (quota.names.has(option.courseKey)) count++;
+    return count;
+  }
+
+  function canMeetQuotas(state, group, flex, take) {
+    const n = state.selected.length + take;
+    if (n > flex.maxCourses || n + group.remaining < flex.minCourses) return false;
+    for (const quota of group.quotas) {
+      const count = quotaCount(state, quota) + take;
+      if (count > quota.max || count + quota.remaining < quota.min) return false;
+    }
+    return true;
+  }
+
   function searchCandidates(courses, strategy, constraints) {
-    const prepared = prepareCourseGroups(courses);
+    const prepared = prepareCourseGroups(courses, Boolean(constraints.flex?.preferTeachers?.length));
     const totalGroups = prepared.groups.length + prepared.skipped.length;
     const result = { plans: [], skipped: prepared.skipped, groupCount: totalGroups, constraints };
     const fail = (reason) => ({ ...result, reason });
@@ -457,15 +542,23 @@
     if (min !== undefined && max !== undefined && min > max) return fail("最低学分不能高于最高学分。");
     const requireCredits = min !== undefined || max !== undefined;
     const limits = { ...constraints, minCredits: min ?? 0, maxCredits: max ?? Infinity };
+    const flexError = prepareFlex(limits);
+    if (flexError) return fail(flexError);
+    const { flex } = limits;
     const names = constraints.requiredCourseNames ?? [];
-    if (!Array.isArray(names) || names.some((name) => typeof name !== "string" || !normalize(name))) {
+    if (!validNames(names)) {
       return fail("请检查必排课程名称。");
     }
     const missing = new Map(names.map((name) => [courseNameKey(name), normalize(name)]));
-    const groups = prepared.groups.map((group) => ({
-      ...groupEquivalentOptions(group, requireCredits),
-      required: missing.delete(courseNameKey(group.courseName))
-    })).sort((a, b) => Number(b.required) - Number(a.required) || a.options.length - b.options.length);
+    const groups = prepared.groups.map((group) => {
+      const key = courseNameKey(group.courseName);
+      const choices = groupEquivalentOptions(group, requireCredits, flex);
+      const quotas = flex?.groups.filter(rule => rule.names.has(key)) || [];
+      // Resolve mandatory sets before unrelated electives fill the search.
+      const priority = quotas.some(rule => rule.min > 0) ? 2 :
+        flex?.preferCourses.has(key) || choices.options.some(option => option.preferred) ? 1 : 0;
+      return { ...choices, key, quotas, priority, required: missing.delete(key) };
+    }).sort((a, b) => Number(b.required) - Number(a.required) || b.priority - a.priority || a.options.length - b.options.length);
     if (missing.size) return fail(`必排课程「${missing.values().next().value}」缺少有效上课时间或不在候选中。`);
     if (!groups.length) return fail("没有可排课的教学班，请检查上课时间。");
     const unknown = groups.find((group) => group.required && !group.options.length);
@@ -476,36 +569,53 @@
     // Suffix bounds ignore clashes, so they only discard impossible totals.
     // Alternatives within one course contribute at most one class's credits.
     let availableCredits = 0;
-    let mandatoryCredits = 0;
+    let mandatoryCredits = 0, availableCourses = 0;
     for (let i = groups.length - 1; i >= 0; i -= 1) {
       const group = groups[i];
       group.maxRemaining = availableCredits;
       group.minRemaining = mandatoryCredits;
+      group.remaining = availableCourses;
+      if (group.options.length) {
+        availableCourses++;
+        for (const quota of group.quotas) quota.remaining++;
+      }
       const credits = group.options.map((option) => option.credits);
       availableCredits = addCredits(availableCredits, Math.max(0, ...credits));
       if (group.required) mandatoryCredits = addCredits(mandatoryCredits, Math.min(...credits));
     }
     if (mandatoryCredits > limits.maxCredits) return fail(`必排课程至少需要 ${mandatoryCredits} 学分，请提高最高学分或减少必排课。`);
     if (availableCredits < limits.minCredits) return fail(`候选课程最多 ${availableCredits} 学分，请加入更多课程或降低最低学分。`);
+    if (availableCourses < flex?.minCourses) return fail(`满足时间和学分条件的候选只有 ${availableCourses} 门，请降低最低门数。`);
+    if (groups.filter(group => group.required).length > flex?.maxCourses) return fail("必排课程超过了最高门数。");
+    for (const quota of flex?.groups || []) {
+      if (quota.remaining < quota.min || quota.min > flex.maxCourses) {
+        return fail(`课程组合「${[...quota.names].join("、")}」无法选够 ${quota.min} 门，请检查候选课与数量限制。`);
+      }
+    }
 
     let states = [{ selected: [], skippedCourseNames: [], occupancy: new Map(), credits: 0, metrics: null,
       dayMode: limits.dayMode,
+      periods: flex?.daily ? new Uint32Array(7 * limits.weekCount) : undefined,
+      flexScore: flex?.scored ? 0 : undefined,
       weeks: new Uint8Array(limits.weekCount), dayMask: 0 }];
     for (const group of groups) {
+      if (group.options.length) for (const quota of group.quotas) quota.remaining--;
       const canFinish = (credits) =>
         (min === undefined || addCredits(credits, group.maxRemaining) >= min)
         && (max === undefined || addCredits(credits, group.minRemaining) <= max);
       const next = [];
       for (const state of states) {
-        if (!group.required && canFinish(state.credits)) {
+        if (!group.required && canFinish(state.credits) && (!flex || canMeetQuotas(state, group, flex, 0))) {
           next.push({ ...state, skippedCourseNames: [...state.skippedCourseNames, group.courseName] });
         }
+        if (flex && !canMeetQuotas(state, group, flex, 1)) continue;
         for (const option of group.options) {
           const credits = addCredits(state.credits, option.credits);
           if (!canFinish(credits) || !isOptionAllowed(state, option, limits) || hasConflict(state.occupancy, option.sessions)) {
             continue;
           }
-          next.push(addOption(state, option, credits));
+          const choice = addOption(state, option, credits, flex);
+          if (choice) next.push(choice);
         }
       }
       // Once the last course that could fill a requested slot is past,
@@ -529,7 +639,9 @@
     // Rank before truncating, so asking for one plan returns the top result.
     candidates.sort((left, right) => comparePlans(left, right, strategy));
     if (candidates.length) return { ...result, candidates };
-    return fail(explainRequiredConflict(groups, limits) || (limits.targets.length
+    return fail(explainRequiredConflict(groups, limits) || (flex
+      ? "未找到同时符合自定义要求和原排课限制的方案，请检查课程组合、节次和天数。"
+      : limits.targets.length
       ? "无法同时满足指定的有课时段、学分和其他要求，请调整时间表或更换教学班。"
       : "未找到符合要求的方案，请检查必排课、学分和时间限制。"));
   }
@@ -549,7 +661,7 @@
       const entries = limits[key] ?? [];
       if (!Array.isArray(entries) || !entries.every(value => key.endsWith("Days")
         ? Number.isInteger(value) && value >= 1 && value <= 7
-        : typeof value === "string" && /^[1-7]:([1-9]|[12]\d|30)$/.test(value))) return "请检查指定的星期和节次。";
+        : validSlot(value))) return "请检查指定的星期和节次。";
       limits[key] = [...new Set(entries)];
     }
     limits.targets = [...limits.requiredDays, ...limits.requiredSlots];
@@ -593,6 +705,7 @@
           }
         }
         if (!isOptionAllowed({}, option, limits)) return false;
+        if (limits.flex) prepareFlexOption(option, group.key, limits);
         for (const target of limits.targets) {
           if (typeof target === "number" ? option.dayMask & (1 << (target - 1)) : slots.has(target)) lastChance.set(target, group);
         }
@@ -672,10 +785,101 @@
     return false;
   }
 
-  function addOption(state, option, credits) {
-    const occupancy = new Map(state.occupancy);
+  function prepareFlexOption(option, courseKey, { flex, weekCount }) {
+    option.courseKey = courseKey;
+    // One preferred course or teacher is worth one two-period weekly
+    // meeting. Charge an avoided period only in weeks it actually occurs.
+    option.flexScore = 2 * weekCount * (Number(flex.preferCourses.has(courseKey)) + Number(option.preferred));
+    const slots = new Map();
+    if (flex.daily) option.periods = new Map();
+    for (const { day, start, end, weekMask } of option.sessions) {
+      const weeks = weekMask & ((1 << weekCount) - 1);
+      if (flex.daily) {
+        const block = ((1 << (end - start + 1)) - 1) << (start - 1);
+        for (let mask = weeks; mask; mask &= mask - 1) {
+          const w = 31 - Math.clz32(mask & -mask);
+          const index = w * 7 + day - 1;
+          option.periods.set(index, (option.periods.get(index) || 0) | block);
+        }
+      }
+      if (flex.preferSlots.size || flex.avoidSlots.size) {
+        for (let s = start; s <= end; s++) {
+          const key = day + ":" + s;
+          slots.set(key, (slots.get(key) || 0) | weeks);
+        }
+      }
+    }
+    for (const [key, weeks] of slots) {
+      if (flex.preferSlots.has(key)) option.flexScore += countBits(weeks);
+      if (flex.avoidSlots.has(key)) option.flexScore -= countBits(weeks);
+    }
+  }
+
+  function mergePeriods(previous, option, flex) {
+    const periods = previous.slice();
+    for (const [index, block] of option.periods) {
+      periods[index] |= block;
+      const mask = periods[index];
+      if (flex.maxDaily && countBits(mask) > flex.maxDaily) return null;
+      if (flex.maxConsecutive) {
+        // Intersect neighbouring bits once per allowed period. A longer
+        // uninterrupted run leaves at least one bit set.
+        let run = mask;
+        for (let n = 0; run && n < flex.maxConsecutive; n++) run &= run >>> 1;
+        if (run) return null;
+      }
+    }
+    if (flex.maxEarlyDays !== undefined || flex.maxEveningDays !== undefined) {
+      for (let w = 0; w < option.weeks.length; w++) {
+        if (!option.weeks[w]) continue;
+        let early = 0, evening = 0;
+        for (let day = 0; day < 7; day++) {
+          const mask = periods[7 * w + day];
+          if (mask & 3) early++;
+          if (mask >>> 10) evening++;
+        }
+        if (early > flex.maxEarlyDays || evening > flex.maxEveningDays) return null;
+      }
+    }
+    return periods;
+  }
+
+  // Gaps can be filled by a later course. Check them on finished plans,
+  // never discard a partial timetable just because a bridge is missing.
+  function gapsAllowed(periods, maxGap) {
+    for (let mask of periods) {
+      let last = 0;
+      for (; mask; mask &= mask - 1) {
+        const section = 32 - Math.clz32(mask & -mask);
+        if (last && section - last - 1 > maxGap) return false;
+        last = section;
+      }
+    }
+    return true;
+  }
+
+  function keepsBreak(weeks, minimum, final) {
+    const last = weeks.findLastIndex(Boolean);
+    let active = 0;
+    for (let w = 0; w < last; w++) {
+      if (!weeks[w]) continue;
+      if (breakLength(weeks, w, last) < minimum) return false;
+      active++;
+    }
+    if (!final || last < 0) return true;
+    const tail = WEEK_PATTERNS[weeks[last]];
+    // There is no following teaching week at the end of the term. Bound
+    // the final wrap by the free days in that week, not an empty week.
+    return tail.longest >= minimum || (active > 0 && tail.suffix + tail.prefix >= minimum);
+  }
+
+  function addOption(state, option, credits, flex) {
+    const periods = flex?.daily ? mergePeriods(state.periods, option, flex) : undefined;
+    if (periods === null) return null;
     const weeks = state.weeks.slice();
     for (let w = 0; w < weeks.length; w++) weeks[w] |= option.weeks[w];
+    if (flex?.minBreak && !keepsBreak(weeks, flex.minBreak, false)) return null;
+    const occupancy = new Map(state.occupancy);
     for (const session of option.sessions) {
       for (let section = session.start; section <= session.end; section += 1) {
         const key = `${session.day}:${section}`;
@@ -687,6 +891,8 @@
       skippedCourseNames: state.skippedCourseNames,
       credits,
       occupancy,
+      periods,
+      flexScore: flex?.scored ? state.flexScore + option.flexScore : undefined,
       dayMode: state.dayMode,
       weeks,
       dayMask: state.dayMask | option.dayMask,
@@ -705,14 +911,17 @@
         score: scoreTuple(measureState(state), strategy)
       }))
       .sort(compareScoredStates);
-    if (constraints.minCredits > 0) {
-      // A low-count subtotal may be the only way to hit an exact credit
-      // target later. Reserve one path per subtotal before filling by rank.
+    const { flex } = constraints;
+    if (constraints.minCredits > 0 || flex?.maxCourses || flex?.groups.length) {
+      // A lower subtotal or a different set of remaining quota slots may
+      // be the only way to meet a later mandatory course or credit target.
       const subtotals = new Set();
       const kept = new Set();
       for (const { state } of ranked) {
-        if (subtotals.has(state.credits)) continue;
-        subtotals.add(state.credits);
+        const key = flex ? [state.credits, state.selected.length,
+          ...flex.groups.map(rule => quotaCount(state, rule))].join("/") : state.credits;
+        if (subtotals.has(key)) continue;
+        subtotals.add(key);
         kept.add(state);
         if (kept.size === MAX_BEAM_WIDTH) break;
       }
@@ -728,6 +937,16 @@
   function meetsFinalConstraints(state, constraints) {
     if (!state.selected.length || state.credits < constraints.minCredits || state.credits > constraints.maxCredits) return false;
     if (!covers(state, constraints.targets)) return false;
+    const { flex } = constraints;
+    if (flex) {
+      if (state.selected.length < flex.minCourses || state.selected.length > flex.maxCourses) return false;
+      for (const rule of flex.groups) {
+        const count = quotaCount(state, rule);
+        if (count < rule.min || count > rule.max) return false;
+      }
+      if (flex.minBreak && !keepsBreak(state.weeks, flex.minBreak, true)) return false;
+      if (flex.maxGap !== undefined && !gapsAllowed(state.periods, flex.maxGap)) return false;
+    }
     const metrics = measureState(state);
     return (constraints.earlyPolicy !== "require" || metrics.earlySessions > 0)
       && (constraints.eveningPolicy !== "require" || metrics.eveningSessions > 0);
@@ -765,11 +984,12 @@
   }
 
   function scoreTuple(metrics, strategy) {
+    const first = [-metrics.selectedCount];
+    if (metrics.flexScore !== undefined) first.push(-metrics.flexScore);
     if (strategy === "max-courses") {
-      return [-metrics.selectedCount];
+      return first;
     }
     const compact = [
-      -metrics.selectedCount,
       rankedDays(metrics),
       metrics.dayMode === "weekly" ? metrics.averageDays : metrics.weightedDays,
       -metrics.averageBreak,
@@ -781,12 +1001,12 @@
       metrics.earlySessions
     ];
     if (strategy === "long-break") {
-      return [-metrics.selectedCount, -metrics.averageBreak, compact[1], compact[2], metrics.peakDays, ...compact.slice(4)];
+      return [...first, -metrics.averageBreak, compact[0], compact[1], metrics.peakDays, ...compact.slice(3)];
     }
     if (strategy === "no-early") {
-      return [-metrics.selectedCount, metrics.earlySessions, metrics.earlySections, ...compact.slice(1)];
+      return [...first, metrics.earlySessions, metrics.earlySections, ...compact];
     }
-    return compact;
+    return [...first, ...compact];
   }
 
   function scorePlan(metrics, totalGroups, availableCredits = metrics.selectedCredits) {
@@ -969,6 +1189,7 @@
       selectedCredits: state.credits,
       density: totalSpan > 0 ? occupiedSections / totalSpan : 0
     };
+    if (state.flexScore !== undefined) state.metrics.flexScore = state.flexScore;
     return state.metrics;
   }
 

@@ -305,7 +305,9 @@ for (const [name, options, displayed, submitted] of [
 
 test("reading, opening, cross-checking and locating a plan never make a selection", async t => {
   const page = fixture(t);
-  await page.autoScan();
+  assert.equal(page.autoScan, undefined, "old auto-read settings must not start a job");
+  const directory = await page.send("SCAN_COURSE_GROUPS");
+  assert.equal(directory.ok, true, directory.error);
   await settle();
   const panel = await page.open();
   await panel.act("scan");

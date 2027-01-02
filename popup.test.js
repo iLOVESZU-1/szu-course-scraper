@@ -99,7 +99,7 @@ async function openPopup(t, { url = courseUrl, store = {}, replies = {} } = {}) 
 
 test("an unrelated site cannot trigger a scan, automatic reading or script injection", async (t) => {
   const { el, window, messages, injections } = await openPopup(t, { url: "https://bkxk.szu.edu.cn.example.org/" });
-  for (const id of ["autoToggle", "scanCourseGroups", "scanAllPages", "expandAndScrape", "expandAllPages", "showCalendar", "showEnrollment"]) {
+  for (const id of ["openAi", "scanDirectory", "scanCourseGroups", "scanAllPages", "expandAndScrape", "expandAllPages", "showCalendar", "showEnrollment"]) {
     assert.equal(el(id).disabled, true, id);
     el(id).click();
   }
@@ -778,4 +778,164 @@ test("manual course edit and removal keep the old plan invalid and clear only th
   await generateFromPopup(restored);
   assert.doesNotMatch(restored.el("courseRows").textContent, /实践/);
   assert.equal(restored.el("creditLabel").textContent, "3");
+});
+
+test("reading the full section is opt-in, includes teaching classes and has no default page cutoff", async t => {
+  const store = { "courseScraper:autoHosts:v2": { "bkxk.szu.edu.cn": true } };
+  const popup = await openPopup(t, { store, replies: {
+    SCAN_COURSE_GROUPS_ALL_PAGES: { ok: true, groups: [group], pages: 52, result: resultFor(classes) }
+  } });
+  assert.equal(popup.el("autoToggle"), null);
+  assert.deepEqual(popup.messages, []);
+  popup.el("scanAllPages").click();
+  await settle();
+  assert.equal(popup.messages.length, 1);
+  assert.equal(popup.messages[0].payload.readAllDetails, true);
+  assert.equal(Object.hasOwn(popup.messages[0].payload, "maxPages"), false);
+  assert.match(popup.el("courseRows").textContent, /乙老师/);
+  assert.match(popup.el("status").textContent, /52 页/);
+  assert.deepEqual(store["courseScraper:groups:bkxk.szu.edu.cn"].selectedGroupKeys, [group.key]);
+  popup.el("crawlPageLimit").value = "75";
+  popup.el("scanDirectory").click();
+  await settle();
+  assert.equal(popup.messages.at(-1).payload.readAllDetails, false);
+  assert.equal(popup.messages.at(-1).payload.maxPages, 75);
+});
+
+test("a background full scan is recovered once and preserves deliberate unchecks", async t => {
+  const other = { ...group, courseName: "数据库", courseNumber: "DB", key: "db" };
+  const store = {
+    "courseScraper:groups:bkxk.szu.edu.cn": { groups: [other], selectedGroupKeys: [] },
+    "courseScraper:scanState:bkxk.szu.edu.cn": { status: "done", mode: "all", message: "已读完 3 页" },
+    "courseScraper:scanned:bkxk.szu.edu.cn": [group, other]
+  };
+  saveResult(store, resultFor([...classes, { ...other, time: "周三 3-4节" }]));
+  const first = await openPopup(t, { store });
+  assert.match(first.el("status").textContent, /3 页/);
+  assert.equal(first.el("countLabel").textContent, "2");
+  assert.equal(store["courseScraper:scanned:bkxk.szu.edu.cn"], undefined);
+  const again = await openPopup(t, { store });
+  assert.equal(again.el("countLabel").textContent, "2");
+  assert.deepEqual(again.messages, []);
+});
+
+test("reopening a running scan only queries its status, pause is explicit", async t => {
+  const store = { "courseScraper:scanState:bkxk.szu.edu.cn": { status: "running", mode: "all" } };
+  const popup = await openPopup(t, { store, replies: {
+    GET_SCAN_STATE: { ok: true, active: true, message: "第 3 页" }, PAUSE_SCAN: { ok: true, paused: true }
+  } });
+  assert.deepEqual(popup.messages.map(m => m.type), ["GET_SCAN_STATE"]);
+  assert.equal(popup.el("scanAllPages").disabled, true);
+  assert.equal(popup.el("pauseScan").disabled, false);
+  assert.match(popup.el("status").textContent, /第 3 页/);
+  popup.el("pauseScan").click();
+  await settle();
+  assert.equal(popup.messages.at(-1).type, "PAUSE_SCAN");
+  assert.equal(popup.el("pauseScan").disabled, true);
+});
+
+async function aiPopup(t, store, reply) {
+  const popup = await openPopup(t, { store });
+  const { window, el } = popup;
+  const calls = [];
+  const session = {};
+  window.TextDecoder = TextDecoder;
+  window.chrome.permissions = { request: (permission, done) => done(true) };
+  window.chrome.storage.session = {
+    get(key, done) { done(key ? { [key]: session[key] } : session); },
+    set(data, done) { Object.assign(session, data); done(); },
+    remove(keys, done) { for (const key of [keys].flat()) delete session[key]; done(); }
+  };
+  window.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }));
+  };
+  const dialog = el("aiDialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new window.Event("close")); };
+  el("openAi").click();
+  await settle();
+  return { ...popup, calls, session };
+}
+
+async function parseAi(popup, text) {
+  setRuleInput(popup, "aiText", text);
+  setRuleInput(popup, "aiBase", "https://ai.example.org/v1");
+  setRuleInput(popup, "aiModel", "my-model");
+  setRuleInput(popup, "aiKey", "fake-test-key");
+  popup.el("interpretAi").click();
+  for (let n = 0; n < 40 && popup.el("aiText").disabled; n++) await delay(5);
+}
+
+test("AI asks for review, respects manual rules, keeps secrets separate and restores the resulting plan", async t => {
+  const store = {};
+  saveResult(store, resultFor(classes.map(c => ({ ...c, rawText: "private-raw" }))));
+  const first = await aiPopup(t, store, { requiredCourses: ["数据结构"], freeDays: [1],
+    maxDaily: 4, preferTeachers: ["乙老师"], unsupported: ["<img onerror=bad>"] });
+  assert.equal(first.calls.length, 0);
+  await parseAi(first, "周一没课，最多四节，数据结构必排，最好是乙老师");
+  assert.equal(first.calls.length, 1);
+  const call = first.calls[0];
+  assert.equal(call.url, "https://ai.example.org/v1/chat/completions");
+  assert.doesNotMatch(call.options.body, /private-raw|bkxk\.szu|CS101|甲老师|fake-test-key/);
+  assert.deepEqual(JSON.parse(JSON.parse(call.options.body).messages[1].content), { request: first.el("aiText").value });
+  assert.equal(first.el("aiUnmet").querySelector("img"), null);
+  assert.match(first.el("aiUnmet").textContent, /未纳入/);
+  assert.equal(first.el("countLabel").textContent, "2");
+  assert.equal(first.el("applyAi").disabled, false, first.el("aiStatus").textContent);
+  first.el("applyAi").click();
+  await delay(75);
+  assert.equal(first.el("aiDialog").open, false, first.el("aiStatus").textContent);
+  assert.match(first.el("courseRows").textContent, /乙老师/);
+  assert.doesNotMatch(first.el("courseRows").textContent, /甲老师/);
+  assert.doesNotMatch(JSON.stringify(store), /fake-test-key|周一没课/);
+  assert.equal(Object.values(first.session).includes("fake-test-key"), true);
+  assert.ok(!first.messages.some(m => m.type === "SHOW_ENROLLMENT"));
+  const reopened = await aiPopup(t, store);
+  assert.equal(reopened.el("showCalendar").disabled, false);
+  assert.match(reopened.el("aiItems").textContent, /每天最多 4 节/);
+  reopened.el("removeAi").click();
+  assert.equal(reopened.el("countLabel").textContent, "2");
+  assert.equal(reopened.el("aiLabel").textContent, "AI 排课");
+  assert.equal(reopened.calls.length, 0);
+});
+
+test("an impossible AI change keeps the prior timetable, and unchecked criteria are removed before retry", async t => {
+  const store = {};
+  saveResult(store, resultFor(classes));
+  const before = await openPopup(t, { store });
+  await generateFromPopup(before);
+  const old = before.el("courseRows").textContent;
+  const popup = await aiPopup(t, store, { minCredits: 20, maxDaily: 4 });
+  await parseAi(popup, "20学分起，每天最多四节");
+  popup.el("applyAi").click();
+  await delay(70);
+  assert.match(popup.el("aiStatus").textContent, /原方案已保留/);
+  assert.equal(popup.el("courseRows").textContent, old);
+  assert.equal(popup.el("showCalendar").disabled, false);
+  popup.el("aiItems").querySelector('input[value=minCredits]').click();
+  popup.el("applyAi").click();
+  await delay(70);
+  assert.equal(popup.el("aiDialog").open, false);
+  assert.equal(popup.el("aiLabel").textContent, "AI 要求 · 1");
+  assert.equal(popup.calls.length, 1);
+});
+
+test("presets work without an API, can be undone and changes in the draft invalidate a preview", async t => {
+  const store = {};
+  saveResult(store, resultFor(classes));
+  const popup = await aiPopup(t, store);
+  const { el } = popup;
+  el("aiPresets").querySelector("button").click();
+  assert.equal(el("applyAi").disabled, false);
+  setRuleInput(popup, "aiText", "周五要有课");
+  assert.equal(el("applyAi").disabled, true);
+  el("aiPresets").querySelector("button").click();
+  el("applyAi").click();
+  await delay(85);
+  assert.equal(el("strategySelect").value, "long-break");
+  el("openAi").click();
+  el("removeAi").click();
+  assert.equal(el("strategySelect").value, "compact");
+  assert.equal(popup.calls.length, 0);
 });

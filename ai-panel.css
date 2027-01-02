@@ -1,0 +1,30 @@
+#openAi { margin-left: auto; color: var(--green); background: var(--soft); border-color: #b8dfd2; padding-inline: 13px }
+#openAi.applied { background: var(--green); color: white; border-color: transparent }
+#openAi.applied:hover { background: #055f54 }
+#aiDialog { width: 492px; max-height: calc(100% - 26px); padding: 0; box-shadow: 0 14px 50px #0a32302b }
+#aiDialog[open] { display: flex; flex-direction: column }
+.ai-heading, .ai-actions { padding: 12px 18px; flex: none }
+.ai-heading { border-bottom: 1px solid var(--border) }
+.ai-heading h2 { font-size: 16px }
+#closeAi { margin-left: auto; font-size: 22px; width: 30px }
+.ai-scroll { padding: 12px 18px; overflow: auto; overscroll-behavior: contain }
+.ai-scroll > label:first-child { font-weight: 600 }
+#aiDialog p, #aiDialog span { font-size: 12px; color: var(--muted); margin: 0 }
+#aiText { display: block; border-radius: 9px; border: 1px solid #a6c6bc; padding: 9px 11px; width: 100%; height: 80px; resize: vertical; margin: 6px 0 8px; font: inherit; color: var(--ink) }
+.ai-presets { gap: 6px; flex-wrap: wrap }
+.ai-presets button { height: 25px; padding: 0 9px; font-size: 12px; font-weight: 500; color: var(--green); border-radius: 16px }
+#aiSettings { padding: 9px 12px; margin: 11px 0 8px; background: var(--surface); border-radius: 9px }
+#aiSettings summary { font-weight: 600 }
+#aiProvider { float: right; max-width: 230px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+#aiSettings label { display: block; min-width: 0; margin: 6px 0 0; flex: 1; color: var(--muted); font-size: 12px }
+#aiSettings input { width: 100%; margin-top: 3px; height: 30px; padding-inline: 8px; color: var(--ink); font-size: 13px }
+#aiSettings .line:last-child { margin-top: 3px; justify-content: space-between }
+.ai-share { font-size: 12px; margin-bottom: 4px }
+#aiReview { margin-top: 10px; padding: 10px 12px; background: #edf8f4; border-radius: 9px; overflow-wrap: anywhere }
+#aiItems { margin: 5px 0 }
+#aiItems label { padding: 3px 0 }
+#aiItems label:has(:not(:checked)[type=checkbox]) { color: var(--muted); text-decoration: line-through }
+#aiDialog #aiUnmet, #aiStatus { background: #fff4dd; color: #804411; padding: 7px 10px; border-radius: 7px; font-size: 12px; margin-bottom: 5px }
+#aiStatus { margin: 2px 18px 8px; overflow: auto; flex: none; max-height: 64px; overflow-wrap: anywhere }
+.ai-actions { border-top: 1px solid var(--border) }
+#interpretAi { margin-left: auto }

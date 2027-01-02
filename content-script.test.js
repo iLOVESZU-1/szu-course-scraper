@@ -182,9 +182,13 @@ test("direct public courses survive popup close, preserve weekday labels and omi
 });
 
 test("page limit is checked before clicking next", async (t) => {
-  const { send, clicks } = publicList(t);
+  const { send, clicks, saved } = publicList(t);
   const data = await send("SCAN_COURSE_GROUPS_ALL_PAGES", { maxPages: 1 });
   assert.equal(data.pages, 1);
+  assert.equal(data.partial, true);
+  assert.equal(data.result.partial, true);
+  assert.equal(saved[scanState].partial, true);
+  assert.match(data.message, /上限/);
   assert.deepEqual(clicks, []);
 });
 
@@ -324,14 +328,17 @@ test("explicitly filling a gap keeps other cached courses, even after a one-page
   assert.deepEqual(clicks, ["next", "click", "back"]);
 });
 
-test("injecting the script for calendar preview never launches a second automatic scan", async (t) => {
+test("an old enabled preference, extension injection and opening the popup never initiate a scan", async (t) => {
   const { send, saved, clicks, autoScan } = courseList(t);
   saved["courseScraper:autoHosts:v2"] = { "bkxk.szu.edu.cn": true };
+  assert.equal(autoScan, undefined);
+  assert.equal((await send("GET_SCAN_STATE")).active, false);
+  assert.equal((await send("AUTO_STATE_CHANGED", { enabled: true })).enabled, false);
   const response = await send("SHOW_CALENDAR", { courses: [{ courseName: "数学", day: 1, start: 1, end: 2 }] });
   assert.equal(response.ok, true);
-  await autoScan();
   await new Promise(setImmediate);
   assert.deepEqual(clicks, []);
+  assert.equal(saved[scanState], undefined);
   assert.equal(saved["courseScraper:lastResult"], undefined);
 });
 
@@ -414,6 +421,9 @@ test("enrollment actions are never clicked even if styled as a course count", as
 });
 
 const hostResult = "courseScraper:last:bkxk.szu.edu.cn";
+const scanState = "courseScraper:scanState:bkxk.szu.edu.cn";
+const checkpoint = "courseScraper:scanCheckpoint:bkxk.szu.edu.cn";
+const allPages = "SCAN_COURSE_GROUPS_ALL_PAGES";
 const lastResult = "courseScraper:lastResult";
 const fillGaps = "EXPAND_MISSING_COURSES_ALL_PAGES";
 const gapPayload = { selectedGroupKeys: ["1000000002|课程与教学论"] };
@@ -422,15 +432,14 @@ function sectionIds(result) {
   return Array.from(result.courses, c => c.courseNumber + "/" + c.classNumber).sort();
 }
 
-for (const source of ["public electives", "an automatic single-page scan", "a previous cross-page scan"]) {
+for (const source of ["public electives", "a single-page scan", "a previous cross-page scan"]) {
   test("gap fill preserves matching class numbers and names from " + source, async (t) => {
     const prior = source === "public electives" ? publicList(t) : courseList(t);
     if (source === "public electives") {
       await prior.send("SCAN_COURSE_GROUPS_ALL_PAGES");
       assert.equal(prior.saved[hostResult].directPublic, true);
-    } else if (source === "an automatic single-page scan") {
-      prior.saved["courseScraper:autoHosts:v2"] = { "bkxk.szu.edu.cn": true };
-      await prior.autoScan();
+    } else if (source === "a single-page scan") {
+      await prior.send("EXPAND_SELECTED_COURSES", { selectedGroupKeys: ["1000000003|课程与教学论"] });
     } else {
       await prior.send("EXPAND_SELECTED_COURSES_ALL_PAGES", { selectedGroupKeys: ["1000000003|课程与教学论"] });
     }
@@ -474,7 +483,7 @@ test("a failed gap scan never replaces the cached courses or sends a successful 
   assert.deepEqual(saved[lastResult], original);
 });
 
-test("a quiet automatic page read cannot displace courses already collected across pages", async (t) => {
+test("a manual full read merges unrelated courses already collected across pages", async (t) => {
   const initial = pagedCourseList(t, 1);
   await initial.send("EXPAND_SELECTED_COURSES_ALL_PAGES", {
     selectedGroupKeys: ["1000000001|课程与教学论", ...gapPayload.selectedGroupKeys]
@@ -482,13 +491,12 @@ test("a quiet automatic page read cannot displace courses already collected acro
   await new Promise(setImmediate);
   const previous = initial.saved[hostResult];
   assert.equal(previous.count, 4);
-  const { autoScan, saved, messages } = courseList(t);
+  const { send, saved } = courseList(t);
   saved[hostResult] = saved[lastResult] = structuredClone(previous);
-  saved["courseScraper:autoHosts:v2"] = { "bkxk.szu.edu.cn": true };
-  await autoScan();
-  await new Promise(setImmediate);
-  const notices = messages.filter(message => message.type === "SCRAPE_RESULT");
-  for (const result of [saved[hostResult], saved[lastResult], ...notices.map(m => m.result)]) {
+  const response = await send(allPages, { readAllDetails: true });
+  assert.equal(response.ok, true, response.error);
+  for (const result of [saved[hostResult], saved[lastResult], response.result]) {
+    assert.equal(result.count, 6);
     const kept = sectionIds(result);
     for (const id of sectionIds(previous)) assert.ok(kept.includes(id), "missing cached class " + id);
   }
@@ -532,4 +540,195 @@ test("gap fill preserves distinct sections of one group and deduplicates identic
   await assertGapUnion(t, baseCourses, cachedCourses, [
     "1000000002/01", "1000000002/02", "1000000002/03", "1000000002/04"
   ]);
+});
+
+test("full read includes every class from page one to the end and persists results when the popup closes", async t => {
+  const { send, saved, clicks, document } = pagedCourseList(t, 2);
+  document.getElementById("recommendDown").id = "programDown";
+  document.getElementById("recommendUp").id = "programUp";
+  const running = send(allPages, { readAllDetails: true });
+  const state = await send("GET_SCAN_STATE");
+  assert.equal(state.active, true);
+  assert.equal(state.mode, "all");
+  const response = await running;
+  assert.equal(response.ok, true, response.error);
+  assert.equal(response.partial, false);
+  assert.equal(response.pages, 2);
+  assert.deepEqual(clicks, ["back", "click", "next", "click", "back"]);
+  assert.deepEqual(sectionIds(saved[hostResult]), ["1000000001/01", "1000000001/02", "1000000002/01", "1000000002/02"]);
+  assert.equal(saved["courseScraper:scanned:bkxk.szu.edu.cn"].length, 2);
+  assert.equal(saved[scanState].status, "done");
+  assert.equal(saved[scanState].pages, 2);
+  assert.equal(saved[checkpoint], null);
+  assert.equal((await send("GET_SCAN_STATE")).active, false);
+  assert.doesNotMatch(JSON.stringify(saved), /fake-token|secret/);
+});
+
+test("a missing next page on a known multi-page list is a recoverable failure, not the end", async t => {
+  const { send, saved, document, clicks } = pagedCourseList(t, 1);
+  const previous = { courses: [{ courseName: "数学", courseNumber: "2222222222" }] };
+  saved[hostResult] = previous;
+  const next = document.getElementById("recommendDown");
+  next.hidden = true;
+  const failed = await send(allPages, { readAllDetails: true });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /第 2 页未加载/);
+  assert.equal(saved[scanState].status, "incomplete");
+  assert.equal(saved[hostResult], previous);
+  assert.equal(saved[checkpoint].entries[0].classes.length, 2);
+  assert.doesNotMatch(JSON.stringify(saved), /fake-token|secret/);
+  next.hidden = false;
+  document.querySelector("section").hidden = true;
+  const retried = await send(allPages, { readAllDetails: true });
+  assert.equal(retried.ok, true, retried.error);
+  assert.equal(retried.result.count, 5);
+  assert.equal(saved[checkpoint], null);
+  assert.deepEqual(clicks, ["click", "next", "click", "back"]);
+});
+
+test("pause keeps the old library and does not automatically resume on popup reopen", async t => {
+  const { send, saved, document, clicks, window } = pagedCourseList(t, 1);
+  const original = window.chrome.runtime.sendMessage;
+  let pause;
+  window.chrome.runtime.sendMessage = (message, done) => {
+    original(message, done);
+    if (!pause && /准备翻页/.test(message.text)) pause = send("PAUSE_SCAN");
+  };
+  const response = await send(allPages, { readAllDetails: true });
+  assert.equal(response.ok, false);
+  assert.match(response.error, /暂停/);
+  assert.equal((await pause).paused, true);
+  assert.equal(saved[scanState].status, "incomplete");
+  assert.equal(saved[scanState].pages, 1);
+  assert.equal(saved[hostResult], undefined);
+  assert.equal((await send("GET_SCAN_STATE")).active, false);
+  assert.deepEqual(clicks, ["click"]);
+  document.querySelector("section").hidden = true;
+  const resumed = await send(allPages, { readAllDetails: true });
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.result.count, 4);
+  assert.deepEqual(clicks, ["click", "next", "click", "back"]);
+});
+
+test("a different active section cannot borrow the previous section's interrupted classes", async t => {
+  const { send, saved, document, clicks } = pagedCourseList(t, 1);
+  const next = document.getElementById("recommendDown");
+  next.setAttribute("aria-disabled", "true");
+  assert.equal((await send(allPages, { readAllDetails: true })).ok, false);
+  document.querySelector("section").hidden = true;
+  next.removeAttribute("aria-disabled");
+  next.id = "programDown";
+  document.getElementById("recommendUp").id = "programUp";
+  document.querySelectorAll(".cv-info-title").forEach(node => { node.textContent = node.textContent.replace("周老师", "张老师"); });
+  const result = await send(allPages, { readAllDetails: true });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(saved[hostResult].courses.every(course => course.teacher === "张老师"), true);
+  assert.deepEqual(clicks, ["click", "click", "next", "click", "back"]);
+});
+
+test("a partial teaching-class response is never published as a complete course", async t => {
+  const { send, saved, document } = courseList(t);
+  const prior = { courses: [{ courseName: "数学" }] };
+  saved[hostResult] = prior;
+  document.querySelector(".cv-course-card").hidden = true;
+  const failed = await send(allPages, { readAllDetails: true });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /未读全/);
+  assert.equal(saved[hostResult], prior);
+  assert.equal(saved[scanState].status, "incomplete");
+  document.querySelector(".cv-course-card").hidden = false;
+  const retry = await send(allPages, { readAllDetails: true });
+  assert.equal(retry.ok, true, retry.error);
+  assert.equal(retry.result.count, 3);
+});
+
+test("a slow response after the pager updates is allowed to finish", async t => {
+  const { send, document } = publicList(t);
+  const next = document.getElementById("publicDown");
+  const show = next.onclick;
+  next.onclick = () => {
+    document.querySelector("nav span").textContent = "共2页数据，当前第2页。";
+    let ticks = 0;
+    function delay() { if (++ticks < 90) queueMicrotask(delay); else show(); }
+    delay();
+  };
+  const response = await send(allPages, { readAllDetails: true });
+  assert.equal(response.ok, true, response.error);
+  assert.equal(response.result.count, 2);
+  assert.equal(response.returnedToFirstPage, true);
+});
+
+test("the natural end of a long list is not truncated at 50 pages", async t => {
+  const { send, document } = publicList(t);
+  let current = 1;
+  function render(page) {
+    current = page;
+    document.querySelector("nav span").textContent = "共52页数据，当前第" + page + "页。";
+    document.querySelector(".cv-number-col").textContent = "1234567890[" + String(page).padStart(2, "0") + "]";
+  }
+  document.getElementById("publicDown").onclick = () => render(current + 1);
+  document.getElementById("publicUp").onclick = () => render(current - 1);
+  render(1);
+  const response = await send(allPages, { readAllDetails: true });
+  assert.equal(response.ok, true, response.error);
+  assert.equal(response.pages, 52);
+  assert.equal(response.result.count, 52);
+  assert.equal(response.partial, false);
+  assert.equal(current, 1);
+});
+
+test("a manual request made while the list and seven advertised cards are still rendering waits for both", async t => {
+  const { send, document, clicks } = courseList(t);
+  const list = document.getElementById("recommendBody");
+  const panel = document.querySelector("section");
+  const template = panel.querySelector(".cv-course-card");
+  document.querySelector(".cv-class").textContent = "7";
+  const appendLater = (after, callback) => {
+    function delay() { if (--after > 0) queueMicrotask(delay); else callback(); }
+    delay();
+  };
+  document.querySelector(".cv-class").addEventListener("click", () => {
+    if (panel.hidden) return;
+    appendLater(20, () => {
+      for (let number = 3; number <= 7; number++) {
+        const card = template.cloneNode(true);
+        card.querySelector(".cv-info-title").textContent = "[0" + number + "]李老师";
+        panel.append(card);
+      }
+    });
+  });
+  list.hidden = true;
+  const pending = send(allPages, { readAllDetails: true });
+  appendLater(24, () => { list.hidden = false; });
+  const response = await pending;
+  assert.equal(response.ok, true, response.error);
+  assert.equal(response.result.count, 7);
+  assert.deepEqual(clicks, ["click", "click"]);
+});
+
+test("a list with zero available sections cannot claim to have read all teaching classes", async t => {
+  const { send, saved, document, clicks } = courseList(t);
+  document.querySelector(".cv-class").textContent = "0";
+  const response = await send(allPages, { readAllDetails: true });
+  assert.equal(response.ok, false);
+  assert.match(response.error, /未读到教学班/);
+  assert.equal(saved[scanState].status, "incomplete");
+  assert.equal(saved[hostResult], undefined);
+  assert.deepEqual(clicks, []);
+});
+
+test("a superseded scan cannot overwrite another tab's progress or class library", async t => {
+  const { send, saved, clicks, window } = pagedCourseList(t, 1);
+  const original = window.chrome.runtime.sendMessage;
+  const newer = { owner: "different-tab", status: "running" };
+  window.chrome.runtime.sendMessage = (message, done) => {
+    original(message, done);
+    if (/准备翻页/.test(message.text)) saved[scanState] = newer;
+  };
+  const response = await send(allPages, { readAllDetails: true });
+  assert.equal(response.ok, false);
+  assert.match(response.error, /另一选课页/);
+  assert.equal(saved[scanState], newer);
+  assert.equal(saved[hostResult], undefined);
+  assert.deepEqual(clicks, ["click"]);
 });

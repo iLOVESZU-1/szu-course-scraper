@@ -17,7 +17,9 @@
   window.__courseScraperLoadedVersion = VERSION;
 
   const LAST_RESULT_KEY = "courseScraper:lastResult";
-  const AUTO_HOSTS_KEY = "courseScraper:autoHosts:v2";
+  const SCAN_STATE_KEY = `courseScraper:scanState:${location.host}`;
+  const SCAN_CHECKPOINT_KEY = `courseScraper:scanCheckpoint:${location.host}`;
+  const SCANNED_KEY = `courseScraper:scanned:${location.host}`;
   const CONTENT_SOURCE = "course-scraper-content";
   const POPUP_SOURCE = `course-scraper-popup:${VERSION}`;
   const POPUP_SOURCES = new Set([POPUP_SOURCE, "course-scraper-popup:0.4.9", "course-scraper-popup:0.4.8", "course-scraper-popup:0.4.7", "course-scraper-popup:0.4.6", "course-scraper-popup:0.4.5", "course-scraper-popup:0.4.4", "course-scraper-popup:0.4.3", "course-scraper-popup:0.4.2", "course-scraper-popup:0.4.1", "course-scraper-popup:0.4.0", "course-scraper-popup:0.3.1", "course-scraper-popup:0.3.0", "course-scraper-popup:0.2.4", "course-scraper-popup:0.2.3", "course-scraper-popup:0.2.2", "course-scraper-popup-v2", "course-scraper-popup"]);
@@ -48,16 +50,13 @@
   let activeExpandJob = null;
   let enrollment = null;
   const attempted = new Set();
-  let popupRequested = false;
+  let activeScan = null;
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!POPUP_SOURCES.has(message?.source)) {
       return undefined;
     }
 
-    // Injection into a tab that was already open is not a page load. Don't
-    // start an automatic scan on top of a preview or an explicit request.
-    popupRequested = true;
     handleMessage(message)
       .then(sendResponse)
       .catch((error) => sendResponse({ ok: false, error: error.message || "操作失败" }));
@@ -65,9 +64,20 @@
     return true;
   });
 
-  setTimeout(checkAutoScrape, 700);
-
   async function handleMessage(message) {
+    // Loading this script or reopening the popup never triggers a read,
+    // even when the user had enabled automatic reads in an older version.
+    if (message.type === "GET_SCAN_STATE") {
+      return activeScan ? { ok: true, active: true, ...activeScan } : { ok: true, active: false };
+    }
+    if (message.type === "PAUSE_SCAN") {
+      if (activeScan && activeScan.status === "running") {
+        activeScan.paused = true;
+        return { ok: true, paused: true };
+      }
+      return { ok: true, paused: false };
+    }
+    if (message.type === "AUTO_STATE_CHANGED") return { ok: true, enabled: false };
     // Scanning, changing combinations, or opening a preview ends the
     // previous target session. No action survives a change of timetable.
     if (enrollment) {
@@ -110,7 +120,8 @@
         }
         const groups = scanCourseGroups(document.body);
         const directCourses = extractPublicElectiveTableCourses(document.body);
-        const result = directCourses.length ? buildDirectPublicResult(directCourses, "校公选课当前页") : null;
+        const result = directCourses.length
+          ? await appendToCachedCourses(buildDirectPublicResult(directCourses, "校公选课当前页")) : null;
         if (result) await saveResult(result);
         return { ok: true, groups, count: groups.length, result };
       }
@@ -119,16 +130,9 @@
         if (activeExpandJob) {
           throw new Error("正在读取课程，请等待当前任务结束");
         }
-        activeExpandJob = scanCourseGroupsAcrossPages(message.payload || {});
+        activeExpandJob = runPageScan(message.payload || {});
         try {
-          const response = await activeExpandJob;
-          if (response.result) {
-            await saveResult(response.result);
-          } else if (response.groups.length) {
-            // The popup can close while the page is still scanning.
-            await storageSet({ [`courseScraper:scanned:${location.host}`]: response.groups });
-          }
-          return response;
+          return await activeExpandJob;
         } finally {
           activeExpandJob = null;
         }
@@ -210,12 +214,6 @@
         startPicker();
         return { ok: true };
       }
-      case "AUTO_STATE_CHANGED": {
-        if (message.payload?.enabled) {
-          return startExpandJob("自动展开爬取", { quiet: true, toast: true });
-        }
-        return { ok: true };
-      }
       default:
         return { ok: false, error: "未知操作" };
     }
@@ -235,9 +233,7 @@
         if (!result.courses.length) {
           throw new Error("未读到教学班，已保留上次结果。请在课程列表加载完成后重试。");
         }
-        if (options.quiet) {
-          result = await appendToCachedCourses(result);
-        } else if (options.accumulateSelected) {
+        if (options.accumulateSelected) {
           result = await mergeAccumulatedSelectedResult(result);
         }
         if (options.previewOnly) {
@@ -246,9 +242,6 @@
         } else {
           await saveResult(result);
           notifyPopup(result);
-        }
-        if (options.toast) {
-          showToast(`自动爬取完成：${result.courses.length} 门课程`);
         }
       } catch (error) {
         notifyError(error.message || "展开爬取失败，请刷新页面后重试。");
@@ -273,13 +266,11 @@
     activeExpandJob = (async () => {
       try {
         await sleep(0);
-        let result = await expandSelectedCoursesAcrossPages(selectedGroupKeys, options);
-        if (options.appendMissing) result = await appendToCachedCourses(result, options);
-        await saveResult(result);
+        const { result, message } = await runPageScan(options, selectedGroupKeys);
         notifyPopup(result);
-        showToast(options.appendMissing ? `补读完成，已保留原有教学班，共 ${result.count} 个班` : `已读取 ${result.count} 个教学班`);
+        showToast(message);
       } catch (error) {
-        notifyError(error.message || "自动翻页爬取失败，请刷新页面后重试。");
+        notifyError(error.message || "跨页读取失败，请刷新页面后重试。");
       } finally {
         activeExpandJob = null;
       }
@@ -288,52 +279,8 @@
     return {
       ok: true,
       accepted: true,
-      message: options.appendMissing ? "正在跨页补读，已有教学班将保留。" : "已开始自动翻页爬取，完成后会更新课程表。"
+      message: options.appendMissing ? "正在跨页补读，已有教学班将保留。" : "正在逐页读取，完成后会更新课程表。"
     };
-  }
-
-  async function expandSelectedCoursesAcrossPages(selectedGroupKeys, options = {}) {
-    const selected = [...new Set(selectedGroupKeys)];
-    const visitedPages = new Set();
-    let result = null;
-    let pages = 0;
-    const maxPages = normalizePageLimit(options.maxPages);
-    const pageDelayMs = normalizePageDelay(options.pageDelayMs);
-    const pattern = compileCourseRegex(options.courseRegex);
-    await preparePageScan(pageDelayMs);
-
-    while (pages < maxPages) {
-      const pageKey = pageSignature();
-      if (!pageKey || visitedPages.has(pageKey)) {
-        break;
-      }
-      visitedPages.add(pageKey);
-      const pageResult = await expandDetailsAndBuildResult(document.body, "跨页自动爬取", {
-        selectedGroupKeys: selected,
-        accumulateSelected: true,
-        skipMissingSelected: true,
-        detailDelayMs: options.detailDelayMs
-      });
-      result = mergePageResults(result, pageResult);
-      pages += 1;
-
-      if (pages >= maxPages || !await advancePage(pageKey, pages, pageDelayMs)) break;
-    }
-
-    if (result) {
-      if (pattern) {
-        result.courses = result.courses.filter((course) => pattern.test([course.courseName, course.courseNumber, course.courseCategory, course.rawText].filter(Boolean).join("\n")));
-        result.count = result.courses.length;
-      }
-      result.returnedToFirstPage = await returnToFirstPage(Math.max(500, Math.round(pageDelayMs * 0.55)));
-      result.closedExpandedCount = await closeAllExpandedCourseDetails();
-    }
-
-    if (!result?.courses?.length) {
-      if (options.appendMissing) throw new Error("本栏目未找到待补读课程，已保留原有教学班。请切换到对应栏目再试。");
-      throw new Error("没有在已勾选大类中找到可爬取的教学班");
-    }
-    return { ...result, scope: `跨 ${pages} 页自动爬取`, pageCount: pages };
   }
 
   async function closeAllExpandedCourseDetails() {
@@ -341,6 +288,7 @@
       .filter((row) => isVisible(row) && isCourseRowVisiblyExpanded(row));
     let closed = 0;
     for (const row of rows) {
+      assertScanning();
       const control = row.querySelector(":scope > .cv-class, .cv-class");
       if (!control || !isTeachingClassTrigger(control) || !isVisible(control) || !isCourseRowVisiblyExpanded(row)) {
         continue;
@@ -357,22 +305,6 @@
   function isCourseRowVisiblyExpanded(row) {
     const details = row.querySelectorAll(":scope > .cv-course-table, :scope > .cv-course-card, .cv-course-table, .cv-course-card");
     return [...details].some((detail) => isVisible(detail));
-  }
-
-  function mergePageResults(existing, pageResult) {
-    if (!existing) {
-      return pageResult;
-    }
-    const courses = dedupeCourses([...(existing.courses || []), ...(pageResult.courses || [])]);
-    return {
-      ...pageResult,
-      count: courses.length,
-      courses,
-      expandedCount: Number(existing.expandedCount || 0) + Number(pageResult.expandedCount || 0),
-      detailCourseCount: Number(existing.detailCourseCount || 0) + Number(pageResult.detailCourseCount || 0),
-      processedGroupKeys: [...new Set([...(existing.processedGroupKeys || []), ...(pageResult.processedGroupKeys || [])])],
-      accumulatedSelection: true
-    };
   }
 
   function showWebPreview(result) {
@@ -634,13 +566,9 @@
         detailCourseCount: directPublicCourses.length
       };
     }
-    if (options.quiet && !scanCourseGroups(root).length) {
-      throw new Error("请先打开课程列表，再开启自动读取");
-    }
     const controls = findCourseDetailControls(root)
-      .filter((control) => !options.quiet || isTeachingClassTrigger(control))
       .filter((control) => !selectedGroupKeys || selectedGroupKeys.has(courseGroupKeyFromControl(control)))
-      .slice(0, MAX_DETAIL_CLICKS);
+      .slice(0, selectedGroupKeys ? Infinity : MAX_DETAIL_CLICKS);
     const detailCourses = [];
     let expandedCount = 0;
 
@@ -648,9 +576,7 @@
       throw new Error("没有找到已勾选的大类，请重新读取课程大类后再试");
     }
 
-    if (!options.quiet) {
-      notifyProgress(`找到 ${controls.length} 个课程详情入口，正在展开...`);
-    }
+    notifyProgress(`找到 ${controls.length} 个课程详情入口，正在展开...`);
 
     for (let index = 0; index < controls.length; index += 1) {
       const control = controls[index];
@@ -659,9 +585,7 @@
       }
 
       const openerCourse = parseCourseFromControlContext(control);
-      if (!options.quiet) {
-        notifyProgress(`正在读取课程详情 ${index + 1}/${controls.length}...`);
-      }
+      notifyProgress(`正在读取课程详情 ${index + 1}/${controls.length}...`);
       if (isAlreadyExpanded(control)) {
         const expandedRow = control.closest?.(".cv-row");
         if (expandedRow && isTeachingClassTrigger(control)) {
@@ -689,7 +613,7 @@
     }
 
     await sleep(220);
-    const pageResult = selectedGroupKeys || detailCourses.length || options.quiet ? resultMetadata(scope) : buildResult(root, scope);
+    const pageResult = selectedGroupKeys || detailCourses.length ? resultMetadata(scope) : buildResult(root, scope);
     const courses = dedupeCourses(pageResult.courses || detailCourses);
 
     return {
@@ -729,13 +653,22 @@
       }
     }
     append(base, false);
-    append(existing?.courses || [], existing?.directPublic || existing?.scope?.startsWith("校公选课"));
+    // A verified repeat read of the same numbered section refreshes its
+    // teacher and timetable. Never infer replacement from the name alone.
+    const sectionKey = course => course.courseNumber && course.classNumber &&
+      [course.courseNumber, course.classNumber, course.courseName].join("|");
+    const updated = new Set(options.appendMissing || result.partial ? []
+      : result.courses.map(sectionKey).filter(Boolean));
+    append((existing?.courses || []).filter(course => !updated.has(sectionKey(course))),
+      existing?.directPublic || existing?.scope?.startsWith("校公选课"));
     append(result.courses, result.directPublic);
     const merged = [...courses.values()];
+    const directPublic = merged.every(course => course.directPublic);
     return {
       ...result,
+      scope: !directPublic && result.scope?.startsWith("校公选课") ? "跨栏目累计读取" : result.scope,
       count: merged.length,
-      directPublic: merged.every(course => course.directPublic),
+      directPublic,
       accumulatedSelection: Boolean(options.appendMissing || existing?.accumulatedSelection || result.accumulatedSelection),
       processedGroupKeys: [...new Set([...(options.baseProcessedGroupKeys || []),
         ...(existing?.processedGroupKeys || []), ...(result.processedGroupKeys || [])])],
@@ -745,9 +678,8 @@
 
   async function mergeAccumulatedSelectedResult(result) {
     const existing = await cachedResultForPage();
-    if (!existing?.courses?.length || existing.directPublic || !existing.accumulatedSelection) {
-      return result;
-    }
+    if (!existing?.courses?.length) return result;
+    if (existing.directPublic || !existing.accumulatedSelection) return appendToCachedCourses(result);
 
     const replaced = new Set(result.processedGroupKeys || []);
     // Old versions didn't keep course numbers on teaching-class cards.
@@ -931,68 +863,208 @@
     return groups;
   }
 
-  async function scanCourseGroupsAcrossPages(options = {}) {
-    const allGroups = new Map();
-    const allDirectCourses = new Map();
-    const visitedPages = new Set();
-    let pages = 0;
-    const maxPages = normalizePageLimit(options.maxPages);
-    const pageDelayMs = normalizePageDelay(options.pageDelayMs);
-    const pattern = compileCourseRegex(options.courseRegex);
-    await preparePageScan(pageDelayMs);
-
-    while (pages < maxPages) {
-      const pageKey = pageSignature();
-      if (!pageKey || visitedPages.has(pageKey)) {
-        break;
-      }
-      visitedPages.add(pageKey);
-      for (const course of extractPublicElectiveTableCourses(document.body)) {
-        const key = publicCourseKey(course);
-        if (!pattern || pattern.test([course.courseName, course.courseNumber, course.courseCategory, course.rawText].filter(Boolean).join("\n"))) {
-          allDirectCourses.set(key, course);
-        }
-      }
-      for (const group of scanCourseGroups(document.body)) {
-        if (!pattern || pattern.test([group.courseName, group.courseNumber, group.courseCategory, group.courseNature].filter(Boolean).join("\n"))) {
-          allGroups.set(group.key, group);
-        }
-      }
-      pages += 1;
-
-      if (pages >= maxPages || !await advancePage(pageKey, pages, pageDelayMs)) break;
-    }
-
-    if (!pages) throw new Error("未识别到课程列表，请等待列表加载完成后重试");
-    const returnedToFirstPage = await returnToFirstPage(Math.max(1000, Math.round(pageDelayMs * 0.55)));
-
-    return {
-      ok: true,
-      groups: [...allGroups.values()],
-      count: allGroups.size,
-      pages,
-      returnedToFirstPage,
-      result: allDirectCourses.size ? buildDirectPublicResult([...allDirectCourses.values()], `校公选课跨 ${pages} 页`) : null
-    };
-  }
-
-  async function advancePage(pageKey, pages, pageDelayMs) {
-    const next = findPageControl("next");
-    if (!next) return false;
+  function assertScanning() {
+    if (activeScan?.paused) throw new Error("已暂停读取。");
     ensureSessionActive();
-    const page = readPageInfo(next);
-    notifyProgress(`已读取第 ${pages} 页，正在准备翻页…`);
-    await politeWait(pageDelayMs);
-    const changed = dispatchPageClick(next, "next") && await waitForPageChange(pageKey);
-    // Do not replace a complete cached result when a known next page failed to load.
-    if (!changed && page && page.current < page.total) {
-      throw new Error(`第 ${page.current + 1} 页未加载，已保留上次结果。请稍后重试。`);
+    if ([...document.querySelectorAll(".cv-setting .cv-operate")].some(isVisible)) {
+      throw new Error("请先处理官网中已打开的志愿框。");
     }
-    return changed;
   }
 
-  function normalizePageLimit(value) {
-    return Math.max(1, Math.min(50, Number.parseInt(value, 10) || 50));
+  async function checkScanOwner() {
+    // Two course tabs share the same library. A superseded job must not
+    // overwrite a newer tab's progress, checkpoint or completed results.
+    if (activeScan.owner && (await storageGet([SCAN_STATE_KEY]))[SCAN_STATE_KEY]?.owner !== activeScan.owner) {
+      throw new Error("另一选课页已接管读取，本页停止。");
+    }
+  }
+
+  async function reportScan(message, updates = {}) {
+    assertScanning();
+    await checkScanOwner();
+    const owner = activeScan.owner || Math.random().toString(36).slice(2);
+    Object.assign(activeScan, { message, updatedAt: Date.now() });
+    await storageSet({ [SCAN_STATE_KEY]: { ...activeScan, owner }, ...updates });
+    activeScan.owner = owner;
+    notifyProgress(message);
+    assertScanning();
+  }
+
+  function scanSection() {
+    // Identify the displayed list without retaining a session URL or query.
+    const list = [...document.querySelectorAll(".cv-body")].find(node =>
+      isVisible(node) && !node.closest(".cv-course-table") && node.querySelector(":scope > .cv-row"));
+    const pager = visiblePager();
+    return [location.origin, list?.id || "", list?.closest(".cv-list")?.id || "",
+      pager?.id?.replace(/(?:Up|Down)$/, "") || ""].join("|");
+  }
+
+  async function readPageDetails(page, selected, detailDelayMs) {
+    const targets = page.groups.filter(group => (!selected || selected.has(group.key)) && group.classCount !== "0");
+    for (let index = 0; index < targets.length; index++) {
+      const group = targets[index];
+      if (page.processed.includes(group.key)) continue;
+      await reportScan(`第 ${activeScan.pages + 1} 页 · 正在读取 ${index + 1}/${targets.length} 门 · ${group.courseName}`);
+      // An AJAX expansion can replace the entire list. Always locate the
+      // current row again, and only use the safe class-count trigger.
+      const control = getQueryableRoots(document.body)
+        .flatMap(root => [...root.querySelectorAll(".cv-body > .cv-row > .cv-class")]).find(node =>
+        isTeachingClassTrigger(node) && isCourseDetailControl(node) && courseGroupKeyFromControl(node) === group.key);
+      if (!control) throw new Error(`未找到「${group.courseName}」的教学班入口。`);
+      const opener = parseCourseFromStructuredRow(control);
+      const expanded = isAlreadyExpanded(control);
+      const detail = expanded ? await waitForDetail(control, "") : await openCourseDetail(control);
+      assertScanning();
+      const classes = detail.container && control.isConnected && courseGroupKeyFromControl(control) === group.key
+        ? extractSzuTeachingClassCards(detail.container, opener) : [];
+      if (classes.length !== Number(group.classCount) || classes.some(course => !course.classNumber)) {
+        throw new Error(`「${group.courseName}」教学班未读全，核对到 ${classes.length}/${group.classCount} 个班。`);
+      }
+      if (!expanded) page.expandedCount++;
+      page.classes.push(...classes);
+      page.processed.push(group.key);
+      await politeWait(normalizeDetailDelay(detailDelayMs));
+    }
+  }
+
+  function matchesFilter(pattern, course) {
+    return !pattern || pattern.test([course.courseName, course.courseNumber, course.courseCategory,
+      course.courseNature, course.rawText].filter(Boolean).join("\n"));
+  }
+
+  async function runPageScan(options, selectedKeys = null) {
+    const selected = selectedKeys ? new Set(selectedKeys) : null;
+    const mode = selected ? options.appendMissing ? "missing" : "selected" : options.readAllDetails ? "all" : "groups";
+    const limit = Number.parseInt(options.maxPages, 10);
+    const maxPages = limit > 0 ? limit : Infinity;
+    const delay = normalizePageDelay(options.pageDelayMs);
+    const pattern = compileCourseRegex(options.courseRegex);
+    activeScan = { status: "running", mode, message: "准备读取课程…", pages: 0, updatedAt: Date.now() };
+    let checkpoint;
+    try {
+      await reportScan("准备读取课程…");
+      await preparePageScan(delay);
+      const section = scanSection();
+      const request = JSON.stringify([VERSION, section, mode, [...(selected || [])].sort(), options.courseRegex || ""]);
+      const previous = (await storageGet([SCAN_CHECKPOINT_KEY]))[SCAN_CHECKPOINT_KEY];
+      const total = currentPageInfo()?.total || null;
+      const entries = previous?.request === request && total === previous.total
+        && Date.now() - previous.updatedAt < 86400000 ? previous.entries : [];
+      checkpoint = { request, total, entries: [], updatedAt: Date.now() };
+      const seen = new Set();
+      let partial = false;
+
+      // Revalidate each page against the current list before reusing previously
+      // expanded cards. Any changed prefix invalidates the rest of the checkpoint.
+      let resume = true;
+      while (true) {
+        assertScanning();
+        const index = activeScan.pages;
+        const pageInfo = currentPageInfo();
+        const signature = pageSignature();
+        if (scanSection() !== section || (pageInfo?.total || null) !== total || (pageInfo && pageInfo.current !== index + 1)) {
+          throw new Error("栏目或页码已变化，请回到原栏目。");
+        }
+        if (!signature || seen.has(signature)) throw new Error(`第 ${index + 1} 页为空或与之前重复。`);
+        seen.add(signature);
+        const groups = scanCourseGroups(document.body);
+        const key = JSON.stringify([signature, groups.map(group => group.classCount)]);
+        resume = resume && entries[index]?.key === key;
+        const saved = resume && entries[index];
+        const page = saved ? { ...saved, classes: [...saved.classes], processed: [...saved.processed] }
+          : { key, groups, classes: [], processed: [], expandedCount: 0 };
+        checkpoint.entries.push(page);
+        await reportScan(`${resume ? "接续核对" : "正在读取"}第 ${index + 1}${total ? "/" + total : ""} 页…`);
+        if (mode !== "groups") await readPageDetails(page, selected, options.detailDelayMs);
+        if (pageSignature() !== signature) throw new Error("当前课程列表已变化。");
+        page.direct = selected ? [] : extractPublicElectiveTableCourses(document.body);
+        activeScan.pages++;
+        checkpoint.updatedAt = Date.now();
+        const remaining = pageInfo ? pageInfo.current < total : Boolean(findPageControl("next"));
+        if (!remaining || activeScan.pages >= maxPages) {
+          partial = remaining;
+          break;
+        }
+        await reportScan(`已读取 ${activeScan.pages}${total ? "/" + total : ""} 页，准备翻页…`,
+          { [SCAN_CHECKPOINT_KEY]: checkpoint });
+        await advancePage(signature, activeScan.pages, delay, pageInfo);
+      }
+      const groups = new Map();
+      const classes = [];
+      const direct = [];
+      const processed = new Set();
+      for (const page of checkpoint.entries) {
+        for (const group of page.groups) if (matchesFilter(pattern, group)) groups.set(group.key, group);
+        for (const course of page.classes) if (matchesFilter(pattern, course)) classes.push(course);
+        for (const course of page.direct) if (matchesFilter(pattern, course)) direct.push(course);
+        for (const key of page.processed) processed.add(key);
+      }
+      const pages = activeScan.pages;
+      await reportScan(`已读取 ${pages} 页，正在返回首页…`, { [SCAN_CHECKPOINT_KEY]: checkpoint });
+      const returnedToFirstPage = await returnToFirstPage(Math.max(500, Math.round(delay * 0.55)));
+      if (returnedToFirstPage && mode !== "groups") await closeAllExpandedCourseDetails();
+      assertScanning();
+      if (selected && !classes.length) {
+        if (options.appendMissing) throw new Error("本栏目未找到待补读课程，请切换到对应栏目再试。");
+        throw new Error("没有在已勾选大类中找到可读取的教学班。");
+      }
+      if (mode === "all" && !classes.length && !direct.length) {
+        throw new Error(groups.size
+          ? `找到 ${groups.size} 门课程，但未读到教学班，请核对官网班级数与筛选条件。`
+          : "未读到符合条件的教学班，请核对栏目及筛选条件。");
+      }
+      const fresh = [...dedupeCourses(classes), ...dedupeCourses(direct).map(course => ({ ...course, directPublic: true }))];
+      const result = fresh.length ? await appendToCachedCourses({
+        ...resultMetadata(`跨 ${pages} 页读取`), pageCount: pages, partial, returnedToFirstPage,
+        directPublic: !classes.length, accumulatedSelection: Boolean(classes.length),
+        processedGroupKeys: [...processed], courses: fresh, count: fresh.length,
+        expandedCount: checkpoint.entries.reduce((sum, page) => sum + page.expandedCount, 0)
+      }, options) : null;
+      const groupList = [...groups.values()];
+      const summary = result ? `读到 ${fresh.length} 个教学班，课程库共 ${result.count} 个班` : `读到 ${groups.size} 门课`;
+      const missing = selected ? [...selected].filter(key => !processed.has(key)).length : 0;
+      const message = `${partial ? "已达到页数上限，仅读取前" : "已读完"} ${pages} 页，${summary}`
+        + (missing ? `，仍有 ${missing} 门在所读页面中未找到` : "") + (returnedToFirstPage ? "。" : "，未能返回首页。");
+      if (result) result.scanMessage = message;
+      await checkScanOwner();
+      assertScanning();
+      const done = { ...activeScan, status: "done", hasResult: Boolean(result), partial, message, updatedAt: Date.now() };
+      // Publish the course list and its completion marker together. The popup
+      // may have been closed the entire time or may reopen during this write.
+      await storageSet({
+        ...(result ? resultStorage(result) : {}),
+        ...(!selected ? { [SCANNED_KEY]: groupList } : {}),
+        [SCAN_CHECKPOINT_KEY]: null, [SCAN_STATE_KEY]: done
+      });
+      return { ok: true, groups: groupList, count: groupList.length, pages, result, partial, message, returnedToFirstPage };
+    } catch (error) {
+      await checkScanOwner();
+      const message = `${error.message || "读取中断。"} 已保留原有课程。${checkpoint ? "再次点击同一读取按钮可继续。" : ""}`;
+      const incomplete = { ...activeScan, status: "incomplete", message, updatedAt: Date.now() };
+      await storageSet({
+        ...(checkpoint ? { [SCAN_CHECKPOINT_KEY]: { ...checkpoint, updatedAt: Date.now() } } : {}),
+        [SCAN_STATE_KEY]: incomplete
+      }).catch(() => storageSet({ [SCAN_STATE_KEY]: incomplete }));
+      throw new Error(message);
+    } finally {
+      activeScan = null;
+    }
+  }
+
+  async function advancePage(pageKey, pages, pageDelayMs, pageInfo) {
+    await politeWait(pageDelayMs);
+    await checkScanOwner();
+    assertScanning();
+    let next = findPageControl("next");
+    for (let attempt = 0; !next && pageInfo && attempt < 15; attempt++) {
+      await sleep(160);
+      assertScanning();
+      next = findPageControl("next");
+    }
+    if (pageSignature() !== pageKey || !next || !dispatchPageClick(next, "next")
+      || !await waitForPageChange(pageKey, pageInfo && pages + 1)) {
+      throw new Error(`第 ${pages + 1} 页未加载。`);
+    }
   }
 
   function normalizePageDelay(value) {
@@ -1011,7 +1083,7 @@
   function ensureSessionActive() {
     const hasPassword = [...document.querySelectorAll("input[type='password']")].some(isVisible);
     if (hasPassword || /login|authserver|cas\/login/i.test(location.pathname)) {
-      throw new Error("检测到登录已失效，自动爬取已停止，请重新登录后降低速度重试");
+      throw new Error("检测到登录已失效，读取已停止，请重新登录后继续。");
     }
   }
 
@@ -1029,6 +1101,25 @@
 
   const pagePrefixes = ["recommend", "program", "public"];
 
+  function visiblePager() {
+    const direct = [...document.querySelectorAll(pagePrefixes.map(prefix => `#${prefix}Up,#${prefix}Down`).join(","))].find(isVisible);
+    if (direct) return direct;
+    return [...document.querySelectorAll("a,button,[role='button'],li,span")].find(node =>
+      (isPageControl(node, "next") || isPageControl(node, "previous")) && isVisible(node));
+  }
+
+  function currentPageInfo() {
+    const node = visiblePager();
+    if (node) return readPageInfo(node);
+    for (const parent of document.querySelectorAll("nav,[role='navigation'],.cv-page,[class*='pagination' i]")) {
+      if (isVisible(parent)) {
+        const page = parsePageInfo(parent);
+        if (page) return page;
+      }
+    }
+    return null;
+  }
+
   function findPageControl(direction) {
     for (const prefix of pagePrefixes) {
       const control = document.getElementById(prefix + (direction === "next" ? "Down" : "Up"));
@@ -1040,12 +1131,19 @@
     return [...candidates].find((node) => isPageControl(node, direction) && canReadControl(node) && !atPageBoundary(node, direction)) || null;
   }
 
+  function parsePageInfo(parent) {
+    const text = oneLine(parent.innerText || parent.textContent).replace(/\s+/g, "");
+    const match = text.match(/共(\d+)页(?:数据)?[,，]?(?:当前)?第(\d+)页/);
+    if (match) return { total: Number(match[1]), current: Number(match[2]) };
+    const reverse = text.match(/第(\d+)页[,，/]?共(\d+)页/);
+    return reverse ? { total: Number(reverse[2]), current: Number(reverse[1]) } : null;
+  }
+
   function readPageInfo(node) {
     let parent = node.parentElement;
     for (let depth = 0; parent && depth < 3 && parent !== document.body; depth++, parent = parent.parentElement) {
-      const text = oneLine(parent.innerText || parent.textContent).replace(/\s+/g, "");
-      const match = text.match(/共(\d+)页(?:数据)?[,，]?当前第(\d+)页/);
-      if (match) return { total: Number(match[1]), current: Number(match[2]) };
+      const page = parsePageInfo(parent);
+      if (page) return page;
     }
     return null;
   }
@@ -1066,32 +1164,43 @@
   }
 
   async function preparePageScan(pageDelayMs) {
-    ensureSessionActive();
+    assertScanning();
+    let candidate = pageSignature();
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await sleep(160);
+      assertScanning();
+      const signature = pageSignature();
+      if (signature && signature === candidate) break;
+      candidate = signature;
+    }
     if (!pageSignature()) throw new Error("未识别到课程列表，请等待列表加载完成后重试");
-    if (findPageControl("previous")) notifyProgress("正在返回第一页，随后从头读取课程…");
+    if (findPageControl("previous")) await reportScan("正在返回第一页，随后核对课程…");
     if (!await returnToFirstPage(pageDelayMs)) {
       throw new Error("未能返回第一页，已保留上次结果。请手动回到第一页后重试。");
     }
   }
 
   async function returnToFirstPage(delayMs = 1000) {
-    for (let attempt = 0; attempt < 50; attempt += 1) {
+    const visited = new Set();
+    while (true) {
+      assertScanning();
+      const current = currentPageInfo()?.current;
       const previous = findPageControl("previous");
       if (!previous) {
         // A disabled or missing previous link is not proof that we are on page one.
-        const anchors = document.querySelectorAll(pagePrefixes.map(prefix => `#${prefix}Up,#${prefix}Down`).join(","));
-        return ![...anchors].some((node) => isVisible(node) && readPageInfo(node)?.current > 1);
+        return !current || current === 1;
       }
       const before = pageSignature();
-      ensureSessionActive();
+      if (!before || visited.has(before)) return false;
+      visited.add(before);
+      if (current) await reportScan(`正在返回首页 · 当前第 ${current} 页…`);
       await politeWait(delayMs);
-      if (!dispatchPageClick(previous, "previous")) return false;
-      if (!await waitForPageChange(before)) {
+      assertScanning();
+      if (pageSignature() !== before || !dispatchPageClick(previous, "previous")) return false;
+      if (!await waitForPageChange(before, current && current - 1)) {
         return false;
       }
-      ensureSessionActive();
     }
-    return false;
   }
 
   function isDisabledControl(node) {
@@ -1132,13 +1241,15 @@
       .join("|").replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
   }
 
-  async function waitForPageChange(previousSignature) {
+  async function waitForPageChange(previousSignature, expectedPage) {
     let candidate = "";
-    for (let attempt = 0; attempt < 30; attempt += 1) {
+    for (let attempt = 0; attempt < 65; attempt += 1) {
       await sleep(160);
-      ensureSessionActive();
+      if (activeScan) assertScanning();
+      else ensureSessionActive();
       const signature = pageSignature();
-      if (signature && signature !== previousSignature && signature === candidate) return true;
+      if (signature && signature !== previousSignature && signature === candidate
+          && (!expectedPage || currentPageInfo()?.current === expectedPage)) return true;
       candidate = signature;
     }
     return false;
@@ -1290,17 +1401,20 @@
   }
 
   async function waitForDetail(control, beforeText) {
-    const deadline = Date.now() + (isTeachingClassTrigger(control) ? 6000 : 3200);
+    const expected = isTeachingClassTrigger(control) ? Number(control.textContent) : 0;
+    const attempts = expected ? 80 : 27;
     let best = null;
-    while (Date.now() < deadline) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (activeScan) assertScanning();
       best = findBestDetailContainer(control, beforeText);
-      if (best) {
+      if (best && (!expected || [...best.container.querySelectorAll(".cv-course-card")]
+        .filter(card => isVisible(card) && /[\[【]\d+[\]】]/.test(getFirstText(card, [".cv-info-title", "h5"]))).length >= expected)) {
         return best;
       }
       await sleep(120);
     }
 
-    return {
+    return best || {
       kind: "none",
       container: null,
       text: ""
@@ -2821,12 +2935,18 @@
     return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
-  async function saveResult(result) {
+  function resultStorage(result) {
     const hostKey = resultKeyForHost(location.host);
-    await storageSet({
-      [LAST_RESULT_KEY]: result,
-      ...(hostKey ? { [hostKey]: result } : {})
-    });
+    // Keep only the authoritative host copy for large catalogues. The older
+    // lastResult fallback would otherwise duplicate nearly the entire quota.
+    return {
+      [LAST_RESULT_KEY]: JSON.stringify(result).length > 500000 ? null : result,
+      [hostKey]: result
+    };
+  }
+
+  async function saveResult(result) {
+    await storageSet(resultStorage(result));
   }
 
   function storageGet(keys) {
@@ -2845,19 +2965,6 @@
 
   function resultKeyForHost(host) {
     return host ? `courseScraper:last:${host}` : "";
-  }
-
-  async function checkAutoScrape() {
-    try {
-      const data = await storageGet([AUTO_HOSTS_KEY]);
-      if (!data[AUTO_HOSTS_KEY]?.[location.host] || activeExpandJob || popupRequested) return;
-      // Login and loading pages share this host. Don't replace saved classes
-      // or interact with unrelated controls before the course list is visible.
-      if (!scanCourseGroups(document.body).length && !extractPublicElectiveTableCourses(document.body).length) return;
-      startExpandJob("自动展开爬取", { quiet: true });
-    } catch (error) {
-      notifyError(error.message || "无法自动读取课程");
-    }
   }
 
   function notifyProgress(text, tone = "") {

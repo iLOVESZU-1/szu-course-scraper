@@ -1,5 +1,4 @@
 const LAST_RESULT_KEY = "courseScraper:lastResult";
-const AUTO_HOSTS_KEY = "courseScraper:autoHosts:v2";
 const FILTER_PREFS_KEY = "courseScraper:categoryFilters";
 const POPUP_SOURCE = `course-scraper-popup:${chrome.runtime.getManifest().version}`;
 
@@ -27,6 +26,8 @@ const state = {
   planResult: null,
   activePlanIndex: -1,
   timeRules: {},
+  aiRules: null,
+  aiPrevious: {},
   exportMode: "detailed",
   excludedCategories: new Set(),
   deletedCourseKeys: new Set(),
@@ -83,6 +84,7 @@ function openPanel(id) {
 }
 
 bindRules();
+bindAi();
 for (const tab of tabs) tab.addEventListener("click", () => openPanel(tab.dataset.panel));
 for (const button of [els.optionsButton, els.filterButton]) {
   const panel = els[button.getAttribute("aria-controls")];
@@ -122,7 +124,20 @@ function readSelectedGroups(acrossPages) {
 els.expandAndScrape.addEventListener("click", () => readSelectedGroups(false));
 els.expandAllPages.addEventListener("click", () => readSelectedGroups(true));
 els.scanCourseGroups.addEventListener("click", scanCourseGroups);
-els.scanAllPages.addEventListener("click", scanAllPages);
+els.scanAllPages.addEventListener("click", () => scanPages(true, true));
+els.scanDirectory.addEventListener("click", () => scanPages(true, false));
+els.pauseScan.addEventListener("click", async () => {
+  els.pauseScan.disabled = true;
+  try {
+    const response = await postMessageToActiveTab({ source: POPUP_SOURCE, type: "PAUSE_SCAN" });
+    if (response?.paused) setStatus("正在暂停，保留已读完整页…", "");
+    else els.pauseScan.disabled = false;
+  } catch {
+    setScanProgress(false);
+    setBusy(false);
+    setStatus("选课页连接已中断。回到原栏目，重新点击同一读取按钮继续。", "warn");
+  }
+});
 
 // A checked course can belong to a different SZU category or be newly
 // selected after the last scan. Show the gap before the user makes a plan.
@@ -244,31 +259,6 @@ els.showCalendar.addEventListener("click", async () => {
   }
 });
 
-els.autoToggle.addEventListener("change", async () => {
-  if (!isSupportedCourseUrl(state.currentUrl)) {
-    els.autoToggle.checked = false;
-    setStatus("请在深圳大学本科选课页面开启自动读取。", "warn");
-    return;
-  }
-  const enabled = els.autoToggle.checked;
-  const data = await storageGet([AUTO_HOSTS_KEY]);
-  const autoHosts = data[AUTO_HOSTS_KEY] || {};
-  if (state.currentHost) {
-    autoHosts[state.currentHost] = enabled;
-  }
-  await storageSet({ [AUTO_HOSTS_KEY]: autoHosts });
-
-  try {
-    const reply = await sendToActiveTab("AUTO_STATE_CHANGED", { enabled });
-    if (!reply?.ok) throw new Error(reply?.error || "无法读取当前页面");
-    if (reply.accepted) setBusy(true);
-  } catch (error) {
-    setStatus(`设置已保存，${error.message}`, "warn");
-    return;
-  }
-
-  setStatus(enabled ? "已开启当前网站自动读取" : "已关闭当前网站自动读取", "ok");
-});
 
 els.copyCsv.addEventListener("click", async () => {
   await copyText(toCsv(getVisibleCourses(), state.exportMode), `${exportModeLabel()} CSV 已复制`);
@@ -315,7 +305,7 @@ els.downloadAllPlans.addEventListener("click", () => {
   );
 });
 
-els.generatePlans.addEventListener("click", generateSchedulePlans);
+els.generatePlans.addEventListener("click", () => generateSchedulePlans());
 els.expandAdvanced.addEventListener("click", () => {
   els.advancedOptions.hidden = !els.advancedOptions.hidden;
   els.expandAdvanced.setAttribute("aria-expanded", String(!els.advancedOptions.hidden));
@@ -323,6 +313,13 @@ els.expandAdvanced.addEventListener("click", () => {
 
 for (const input of [els.planningMode, els.strategySelect, els.dayMode, els.maxDaysSelect, els.extraWeeks, els.earlyPolicySelect, els.eveningPolicySelect]) {
   input.addEventListener("change", () => {
+    const key = input === els.strategySelect ? "strategy" : input === els.dayMode ? "dayMode" : "";
+    if (key && state.aiRules?.[key]) {
+      delete state.aiPrevious[key];
+      const rules = { ...state.aiRules };
+      delete rules[key];
+      changeAiRules(Object.keys(rules).length ? rules : null);
+    }
     togglePlanningMode();
     if (state.planResult) {
       invalidatePlans();
@@ -475,7 +472,15 @@ async function init() {
   const deletedKey = deletedCoursesKeyForHost(state.currentHost);
   const groupKey = groupCacheKeyForHost(state.currentHost);
   const planKey = planCacheKeyForHost(state.currentHost);
-  const data = await storageGet([AUTO_HOSTS_KEY, FILTER_PREFS_KEY, filterKey(), LAST_RESULT_KEY, hostKey, deletedKey, groupKey, planKey, scannedKey(), rulesKey()]);
+  const data = await storageGet([FILTER_PREFS_KEY, filterKey(), LAST_RESULT_KEY, hostKey, deletedKey, groupKey, planKey, scannedKey(), rulesKey(), scanStateKey(), crawlKey()]);
+  const scan = data[scanStateKey()];
+  const options = data[crawlKey()];
+  if (options) {
+    els.crawlPageLimit.value = options.maxPages || "";
+    els.crawlDelaySeconds.value = String(options.pageDelayMs / 1000);
+    els.crawlCourseRegex.value = options.courseRegex || "";
+    if (options.maxPages || options.courseRegex) els.optionsButton.click();
+  }
   loadRules(data[rulesKey()]);
   // Remove session parameters stored by earlier releases.
   const cleaned = {};
@@ -487,7 +492,6 @@ async function init() {
     }
   }
   const result = [hostKey, LAST_RESULT_KEY].map((key) => cleaned[key] || data[key]).find(resultBelongsHere);
-  els.autoToggle.checked = data[AUTO_HOSTS_KEY]?.[state.currentHost] === true;
   state.excludedCategories = new Set(data[filterKey()] || data[FILTER_PREFS_KEY] || []);
   state.deletedCourseKeys = new Set(data[deletedKey] || []);
   // v0.7 stored exclusions without course/section identifiers. Only migrate
@@ -510,9 +514,7 @@ async function init() {
   state.courseGroups = Array.isArray(data[groupKey]?.groups) ? data[groupKey].groups : [];
   state.selectedGroupKeys = new Set(data[groupKey]?.selectedGroupKeys || []);
   if (Array.isArray(data[scannedKey()])) {
-    mergeGroups(data[scannedKey()]);
-    await persistGroupCache();
-    await storageRemove([scannedKey()]);
+    await acceptGroups(data[scannedKey()], scan?.mode === "all", true, result);
   }
   for (const filter of categoryFilters) filter.element.checked = state.excludedCategories.has(filter.key);
   state.ready = true;
@@ -526,6 +528,14 @@ async function init() {
   restorePlanSession(data[planKey]);
   const problem = ruleProblem(getCandidateCourses());
   if (problem) setStatus(problem, "warn");
+  if (scan?.status === "running") {
+    openPanel("library");
+    setBusy(true);
+    setScanProgress(true);
+    await followScan();
+  } else if (scan?.status === "incomplete" || scan?.partial) {
+    setStatus(scan.message || "上次没有读完，回到原栏目点击同一按钮继续。", "warn");
+  } else if (data[scannedKey()] && scan?.message) setStatus(scan.message, "ok");
 }
 
 // If an incompatible script wrote only the new rows, also repair the saved
@@ -569,6 +579,10 @@ function finishScrape(result) {
   updateResult(result);
   const candidates = getCandidateCourses();
   if (candidates.length) openPanel("planner");
+  if (result.scanMessage && (!base || result.partial)) {
+    setStatus(result.scanMessage, result.partial ? "warn" : "ok");
+    return;
+  }
   if (base) {
     const left = missingGroups().length;
     const hint = left ? `还有 ${left} 门待补读，请切换到对应栏目。` : "";
@@ -580,6 +594,7 @@ async function runScrape(type, payload = {}) {
   setBusy(true);
   state.pendingAsyncScrape = false;
   state.gapBase = type === "EXPAND_MISSING_COURSES_ALL_PAGES" ? state.result : null;
+  if (type.endsWith("_ALL_PAGES")) setScanProgress(true);
   const statusText = {
     EXPAND_MISSING_COURSES_ALL_PAGES: "正在跨页补读，已有教学班将保留。",
     EXPAND_SELECTED_COURSES: "正在展开已勾选大类并读取教学班...",
@@ -623,60 +638,132 @@ function scanCourseGroups() {
   return scanPages(false);
 }
 
-function scanAllPages() {
-  return scanPages(true);
+function scanStateKey() {
+  return "courseScraper:scanState:" + state.currentHost;
 }
 
-async function scanPages(acrossPages) {
+function crawlKey() {
+  return "courseScraper:crawlOptions:" + state.currentHost;
+}
+
+function setScanProgress(visible) {
+  els.scanProgress.hidden = !visible;
+  els.pauseScan.disabled = !visible;
+}
+
+async function acceptGroups(groups, includeNew, acrossPages, result) {
+  const known = new Set(state.courseGroups.map(group => group.key));
+  const added = mergeGroups(groups);
+  if (includeNew) {
+    // Don't undo a deliberate uncheck or block when a catalogue is reread.
+    for (const { key } of groups) if (!known.has(key)) state.selectedGroupKeys.add(key);
+    // A legacy library may contain visible classes but no directory. Turning
+    // on directory filtering must not quietly hide those previous classes.
+    if (!known.size && groups.length) {
+      const numbers = new Set(groups.map(g => normalized(g.courseNumber)).filter(Boolean));
+      const names = new Set(groups.map(g => normalized(g.courseName)));
+      const previous = new Map();
+      for (const c of result?.courses || []) {
+        if (c.directPublic || c.source === "深大校公选课" || !c.courseName) continue;
+        if (c.courseNumber ? numbers.has(normalized(c.courseNumber)) : names.has(normalized(c.courseName))) continue;
+        const key = [c.courseNumber, c.courseName].filter(Boolean).join("|").toLocaleLowerCase("zh-CN");
+        previous.set(key, { key, courseName: c.courseName, courseNumber: c.courseNumber || "",
+          credits: c.credits || "", courseCategory: c.courseCategory || "", courseNature: c.courseNature || "" });
+        state.selectedGroupKeys.add(key);
+      }
+      mergeGroups([...previous.values()]);
+    }
+  }
+  await persistGroupCache();
+  if (acrossPages) await storageRemove([scannedKey()]);
+  return added;
+}
+
+// Reattach only to an explicitly started job. A status check must never
+// inject a script, move the page, or close an enrollment panel.
+async function followScan() {
+  let info;
+  try {
+    info = await postMessageToActiveTab({ source: POPUP_SOURCE, type: "GET_SCAN_STATE" });
+  } catch { /* navigating or reloading the site interrupts page jobs */ }
+  if (els.scanProgress.hidden) return;
+  if (info?.active) {
+    setStatus(info.message || "正在跨页读取…", "");
+    setTimeout(followScan, 1200);
+    return;
+  }
+  const key = resultKeyForHost(state.currentHost);
+  const latest = await storageGet([scanStateKey(), scannedKey(), key]);
+  const scan = latest[scanStateKey()];
+  if (els.scanProgress.hidden) return;
+  setScanProgress(false);
+  setBusy(false);
+  if (scan?.status !== "done") {
+    setStatus(scan?.status === "incomplete" ? scan.message : "上次读取中断或在其他标签页运行。请回到原选课页查看或继续。", "warn");
+    return;
+  }
+  if (Array.isArray(latest[scannedKey()])) await acceptGroups(latest[scannedKey()], scan.mode === "all", true, latest[key]);
+  if (resultBelongsHere(latest[key]) && (scan.hasResult ?? (scan.mode !== "groups"))) finishScrape(latest[key]);
+  else renderCourseGroups();
+  setStatus(scan.message || "跨页读取完成。", scan.partial ? "warn" : "ok");
+}
+
+async function scanPages(acrossPages, readAllDetails = false) {
   if (!state.ready || state.busy) return;
   setBusy(true);
-  setStatus(acrossPages ? "正在逐页读取课程…" : "正在读取本页课程…", "");
+  setScanProgress(acrossPages);
+  setStatus(acrossPages ? "正在逐页读取" + (readAllDetails ? "教学班…" : "目录…") : "正在读取本页课程…", "");
   try {
     const response = acrossPages
-      ? await sendToActiveTab("SCAN_COURSE_GROUPS_ALL_PAGES", getCrawlOptions())
+      ? await sendToActiveTab("SCAN_COURSE_GROUPS_ALL_PAGES", { ...getCrawlOptions(), readAllDetails })
       : await sendToActiveTab("SCAN_COURSE_GROUPS");
     if (!response?.ok) throw new Error(response?.error || "课程读取失败");
     const back = response.returnedToFirstPage === false ? "，未能返回首页" : "";
+    const added = response.groups?.length ? await acceptGroups(response.groups, readAllDetails, acrossPages, response.result) : 0;
+    els.groupSearch.value = "";
+    const report = response.message || (response.partial ? "已按页数上限停止，未读至末页。" : "");
     if (response.result?.courses?.length) {
       updateResult(response.result, false);
-      openPanel("planner");
-      setStatus(`已读取 ${response.result.courses.length} 个校公选课教学班${back}`, "ok");
+      const candidates = getCandidateCourses().length;
+      if (candidates) openPanel("planner");
+      const note = candidates ? "" : "请勾选课程或检查屏蔽项。";
+      const message = report || `已读 ${response.pages || 1} 页，库中共 ${response.result.courses.length} 个教学班${back}。`;
+      setStatus(message + note, response.partial || !candidates ? "warn" : "ok");
       return;
     }
-    if (!response.groups?.length) {
-      setStatus("未找到课程，请检查页面是否已加载完成，以及翻页筛选条件。", "warn");
-      return;
-    }
-    const added = mergeGroups(response.groups);
-    await persistGroupCache();
-    if (acrossPages) await storageRemove([scannedKey()]);
-    els.groupSearch.value = "";
     renderCourseGroups();
-    setStatus(`已读取 ${response.pages || 1} 页，新增 ${added} 门，累计 ${state.courseGroups.length} 门${back}`, "ok");
+    if (!response.groups?.length || readAllDetails) {
+      setStatus(report || (readAllDetails ? "未读到教学班。若刚升级，请重新加载插件并刷新选课页。" : "未找到课程，请检查列表或筛选条件。"), "warn");
+      return;
+    }
+    setStatus(report || `已读取 ${response.pages || 1} 页，新增 ${added} 门，累计 ${state.courseGroups.length} 门${back}`, response.partial ? "warn" : "ok");
   } catch (error) {
     setStatus(error.message || "读取失败，请检查选课页。", "warn");
   } finally {
+    setScanProgress(false);
     setBusy(false);
   }
 }
 
 function getCrawlOptions() {
-  const pageLimit = Math.max(1, Math.min(50, Number.parseInt(els.crawlPageLimit.value, 10) || 50));
+  const pageLimit = Number.parseInt(els.crawlPageLimit.value, 10);
   const delaySeconds = Math.max(0.5, Math.min(15, Number.parseFloat(els.crawlDelaySeconds.value) || 0.5));
-  els.crawlPageLimit.value = String(pageLimit);
+  els.crawlPageLimit.value = pageLimit > 0 ? String(pageLimit) : "";
   els.crawlDelaySeconds.value = String(delaySeconds);
-  return {
-    maxPages: pageLimit,
+  const options = {
+    ...(pageLimit > 0 ? { maxPages: pageLimit } : {}),
     pageDelayMs: Math.round(delaySeconds * 1000),
     detailDelayMs: Math.max(500, Math.min(2000, Math.round(delaySeconds * 280))),
     courseRegex: String(els.crawlCourseRegex.value || "").trim()
   };
+  storageSet({ [crawlKey()]: options });
+  return options;
 }
 
 async function clearAllCourseCache() {
   const host = state.currentHost;
   const removeKeys = [resultKeyForHost(host), deletedCoursesKeyForHost(host), groupCacheKeyForHost(host),
-    planCacheKeyForHost(host), scannedKey(), rulesKey()];
+    planCacheKeyForHost(host), scannedKey(), rulesKey(), scanStateKey(), crawlKey(), "courseScraper:scanCheckpoint:" + host];
   const data = await storageGet([LAST_RESULT_KEY]);
   if (resultBelongsHere(data[LAST_RESULT_KEY])) removeKeys.push(LAST_RESULT_KEY);
   await storageRemove(removeKeys);
@@ -686,6 +773,9 @@ async function clearAllCourseCache() {
   state.excludedCategories.clear();
   state.deletedCourseKeys.clear();
   loadRules();
+  changeAiRules(null);
+  els.crawlPageLimit.value = els.crawlCourseRegex.value = "";
+  els.crawlDelaySeconds.value = "0.5";
   els.planningMode.value = "simple";
   els.strategySelect.value = "compact";
   els.dayMode.value = "weekly";
@@ -819,29 +909,44 @@ function updateResult(result, showStatus = true, preservePlanCache = false) {
   }
 }
 
-function generateSchedulePlans() {
+function planningInput(rules = state.aiRules) {
+  const base = getScheduleConstraints();
+  // A new AI suggestion replaces the previous suggestion, leaving all
+  // user-entered course, time and credit limits in force.
+  const dayMode = state.aiPrevious.dayMode || els.dayMode.value;
+  if (dayMode === "weekly") delete base.dayMode;
+  else base.dayMode = dayMode;
+  if (base.maxDays) base.extraWeeks = dayMode === "weekly" ? Number(els.extraWeeks.value) : 0;
+  return AiPlanner.compile(getCandidateCourses(), base, rules);
+}
+
+function generateSchedulePlans(rules = state.aiRules, onReviewed) {
   if (!state.ready || state.busy) return;
-  const courses = getCandidateCourses();
-  const problem = ruleProblem(courses);
+  const problem = ruleProblem(getCandidateCourses());
   if (problem) {
+    if (onReviewed) return onReviewed(problem);
     setStatus(problem, "warn");
     openPanel("rules");
     return;
   }
-  if (!courses.length) return;
   setBusy(true);
   setStatus("正在排除时间冲突并比较教学班…", "");
-  const constraints = getScheduleConstraints();
   setTimeout(() => {
+    let failure = "";
     try {
-      const strategy = els.strategySelect.value;
+      const { courses, constraints } = planningInput(rules);
+      const strategy = rules?.strategy || state.aiPrevious.strategy || els.strategySelect.value;
       const outcome = CourseScheduler.generateLayouts(courses, strategy, 8, constraints);
       if (!outcome.plans.length) {
-        invalidatePlans();
-        renderCurrentView();
-        persistPlanSession();
-        setStatus(outcome.reason || "没有符合条件的方案，请检查必排课、学分和时间要求。", "warn");
-        return;
+        if (!onReviewed) {
+          invalidatePlans();
+          renderCurrentView();
+        }
+        throw new Error(outcome.reason || "没有符合条件的方案，请检查必排课、学分和时间要求。");
+      }
+      if (onReviewed) {
+        changeAiRules(rules);
+        openPanel("planner");
       }
       state.planResult = { ...outcome, strategy, generatedAt: new Date().toISOString() };
       populatePlanSelect(outcome.plans);
@@ -852,9 +957,11 @@ function generateSchedulePlans() {
         (unknown ? `，已跳过 ${unknown} 个学分未知的班` : "");
       setStatus(planStatus("已生成", outcome.plans) + skipped, "ok");
     } catch (error) {
-      setStatus(error.message || "排课失败", "warn");
+      failure = error.message || "排课失败";
+      setStatus(failure, "warn");
     } finally {
       setBusy(false);
+      onReviewed?.(failure);
     }
   }, 20);
 }
@@ -1287,11 +1394,12 @@ function fileStem(suffix = "") {
 
 function setBusy(isBusy) {
   state.busy = isBusy;
+  if (!isBusy) setScanProgress(false);
   const blocked = isBusy || !state.ready;
   const candidates = getCandidateCourses();
   const planned = state.activePlanIndex >= 0;
   const problem = updateRuleSummary(candidates);
-  for (const element of [els.crawlPageLimit, els.crawlDelaySeconds, els.crawlCourseRegex, els.autoToggle,
+  for (const element of [els.crawlPageLimit, els.crawlDelaySeconds, els.crawlCourseRegex, els.openAi, els.scanDirectory,
     els.scanCourseGroups, els.scanAllPages, els.clearAllCache, els.clearGroupCache, els.selectAllGroups,
     els.clearAllGroups, els.strategySelect, els.planningMode, els.dayMode, els.maxDaysSelect, els.earlyPolicySelect,
     els.eveningPolicySelect, ...categoryFilters.map((filter) => filter.element),
@@ -1423,6 +1531,8 @@ function getPlanPreferences() {
     maxDays: els.maxDaysSelect.value,
     extraWeeks: els.extraWeeks.value,
     timeRules: state.timeRules,
+    aiRules: state.aiRules,
+    aiPrevious: state.aiPrevious,
     earlyPolicy: els.earlyPolicySelect.value,
     eveningPolicy: els.eveningPolicySelect.value
   };
@@ -1433,17 +1543,20 @@ function restorePlanSession(saved) {
   applyPlanPreferences(saved.preferences);
   state.exportMode = saved.exportMode === "minimal" ? "minimal" : "detailed";
   document.querySelector(`input[name="exportMode"][value="${state.exportMode}"]`).checked = true;
+  let input;
+  try { input = planningInput(); }
+  catch (error) { setStatus(error.message, "warn"); return; }
   // The 0.10 layout schema is unchanged. Retain the user's chosen section
   // combination across this upgrade when every course key still matches.
-  if (!Array.isArray(saved.planResult?.plans) || ![chrome.runtime.getManifest().version, "0.12.0", "0.11.0", "0.10.0"].includes(saved.version)
+  if (!Array.isArray(saved.planResult?.plans) || ![chrome.runtime.getManifest().version, "0.13.0", "0.12.0", "0.11.0", "0.10.0"].includes(saved.version)
     || !saved.planResult.plans.every(plan => Number.isInteger(plan?.layoutIndex) && Number.isInteger(plan.variantIndex)
       && Array.isArray(plan.metrics?.dayCounts) && Array.isArray(plan.courseKeys))
     || saved.resultScrapedAt !== (state.result?.scrapedAt || "")
     || saved.resultCourseCount !== (state.result?.courses?.length || 0)
     || ruleProblem(getCandidateCourses())
-    || !sameConstraints(saved.planResult.constraints, getScheduleConstraints())) return;
+    || !sameConstraints(saved.planResult.constraints, input.constraints)) return;
 
-  const prepared = CourseScheduler.prepareCourseGroups(getCandidateCourses());
+  const prepared = CourseScheduler.prepareCourseGroups(input.courses);
   const coursesByKey = new Map(prepared.groups.flatMap((group) =>
     group.options.map(({ course }) => [courseKey(course), course])
   ));
@@ -1460,8 +1573,10 @@ function restorePlanSession(saved) {
 
 // Chromium storage can reorder object properties across popup sessions.
 function sameConstraints(previous, current) {
-  return previous && Object.keys(previous).length === Object.keys(current).length &&
-    Object.entries(current).every(([key, value]) => JSON.stringify(previous[key]) === JSON.stringify(value));
+  if (previous === current) return true;
+  if (!previous || !current || typeof previous !== "object" || typeof current !== "object") return false;
+  return Array.isArray(previous) === Array.isArray(current) && Object.keys(previous).length === Object.keys(current).length &&
+    Object.keys(current).every(key => Object.hasOwn(previous, key) && sameConstraints(previous[key], current[key]));
 }
 
 function applyPlanPreferences(preferences = {}) {
@@ -1480,6 +1595,14 @@ function applyPlanPreferences(preferences = {}) {
   setSelectValue(els.earlyPolicySelect, preferences.earlyPolicy);
   setSelectValue(els.eveningPolicySelect, preferences.eveningPolicy);
   if (preferences.acceptEvening === false) els.eveningPolicySelect.value = "forbid";
+  if (preferences.aiRules) {
+    try {
+      const saved = AiPlanner.parse(JSON.stringify(preferences.aiRules));
+      if (saved.unsupported.length) throw new Error();
+      state.aiPrevious = preferences.aiPrevious || {};
+      changeAiRules(saved.rules);
+    } catch { setStatus("旧的 AI 要求无法恢复，请重新解析。", "warn"); }
+  }
   togglePlanningMode();
 }
 
